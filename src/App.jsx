@@ -2,7 +2,8 @@ import { HashRouter, Routes, Route } from 'react-router-dom';
 import Home from './pages/Home';
 import Training from './pages/Training';
 import Result from './pages/Result';
-import VideoEvaluation, { preloadAIModel } from './pages/VideoEvaluation';
+import VideoEvaluation from './pages/VideoEvaluation';
+import { preloadAIModel } from './lib/poseModel.js';
 
 // アプリ起動時にAIモデルを事前読み込み
 preloadAIModel();

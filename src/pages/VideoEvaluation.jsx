@@ -1,86 +1,64 @@
 import { useState, useRef, useEffect } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { Camera, ArrowLeft, AlertCircle, Loader2, Activity, User2, Clock } from 'lucide-react';
-import { FilesetResolver, PoseLandmarker } from '@mediapipe/tasks-vision';
-import { motion, AnimatePresence } from 'framer-motion';
+import { Camera, ArrowLeft, AlertCircle, Loader2, Activity, User2, Clock, RotateCcw } from 'lucide-react';
+import { AnimatePresence, motion } from 'framer-motion';
+import { globalPoseLandmarker, preloadAIModel, nextDetectTs, getLastDetectTs, nowMs } from '../lib/poseModel.js';
 
-export let globalPoseLandmarker = null;
-let aiLoadPromise = null;
-
-export const preloadAIModel = () => {
-  if (globalPoseLandmarker || aiLoadPromise) return aiLoadPromise;
-  
-  aiLoadPromise = (async () => {
-    try {
-      const vision = await FilesetResolver.forVisionTasks("https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.34/wasm");
-      globalPoseLandmarker = await PoseLandmarker.createFromOptions(vision, {
-        baseOptions: {
-          modelAssetPath: `https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_full/float16/1/pose_landmarker_full.task`,
-          delegate: "GPU"
-        },
-        runningMode: "VIDEO",
-        numPoses: 1, minPoseDetectionConfidence: 0.5, minPosePresenceConfidence: 0.5, minTrackingConfidence: 0.5
-      });
-
-      // GPU パイプラインを事前ウォームアップ（初回 detectForVideo のラグを解消）
-      // ダミーキャンバスで数フレーム推論し、シェーダコンパイル・メモリ確保を済ませる
-      try {
-        const dummy = document.createElement('canvas');
-        dummy.width = 256;
-        dummy.height = 256;
-        const dctx = dummy.getContext('2d');
-        dctx.fillStyle = '#888';
-        dctx.fillRect(0, 0, 256, 256);
-        const baseTs = performance.now();
-        for (let i = 0; i < 3; i++) {
-          globalPoseLandmarker.detectForVideo(dummy, baseTs + i * 16);
-        }
-      } catch (warmErr) {
-        console.warn("AI Warmup skipped:", warmErr);
-      }
-    } catch (e) {
-      console.error("AI Preload Error", e);
-      aiLoadPromise = null; // 失敗時はリセット → 再呼び出し時にリトライ可能にする
-    }
-  })();
-  return aiLoadPromise;
-};
+// ── 解析の設定 ────────────────────────────────────────────────────────────────
+const UI_UPDATE_MS   = 250;   // 進捗・傾き・回数の画面更新は 1 秒に 4 回まで
+const OVERLAY_MAX_PX = 720;   // 骨格を描く透明キャンバスの長辺の上限（4K 動画でも表示には十分）
+const MIN_RATE       = 0.25;  // 推論が追いつかないときに再生を遅くする下限
+const SKIP_SEC       = 3;     // 動画の最初と最後の 3 秒は数えない（構え・片付け）
 
 const VideoEvaluation = () => {
   const navigate = useNavigate();
   const videoRef = useRef(null);
   const canvasRef = useRef(null);
   const inputRef = useRef(null);
-  const requestRef = useRef(null);
-  
+  const loopRef = useRef({ kind: null, id: null });   // rVFC / rAF のハンドル
+
   const [videoSrc, setVideoSrc] = useState(null);
   const [isProcessing, setIsProcessing] = useState(false);
-  const [isModelLoaded, setIsModelLoaded] = useState(false);
+  const [isModelLoaded, setIsModelLoaded] = useState(!!globalPoseLandmarker);
+  const [modelFailed, setModelFailed] = useState(false);
   const [progress, setProgress] = useState(0);
   const [debugData, setDebugData] = useState({ tilt: 0, compressions: 0 });
   const [showInstructions, setShowInstructions] = useState(true);
-  
-  const statsRef = useRef({
-    totalFrames: 0, tiltValues: [], bpmValues: [], lastY: -1,
-    isMovingDown: false, peakY: 0, lastCompTime: 0, compressions: 0, recentBpms: []
+
+  const newStats = () => ({
+    tiltValues: [], bpmValues: [], lastY: -1, prevDiff: null, prevTime: null,
+    isMovingDown: false, lastCompTime: null, compressions: 0, tilt: 0,
   });
+  const statsRef = useRef(newStats());
   const isAnalyzingRef = useRef(false);
+  // 再生速度の自動調整に使う値
+  const perfRef = useRef({ procEma: 0, lastMediaTime: -1, frameSec: 1 / 30, lastUi: 0, skipFactor: 1 });
+
+  const loadModel = async () => {
+    setModelFailed(false);
+    const ok = await preloadAIModel();
+    if (ok && globalPoseLandmarker) setIsModelLoaded(true);
+    else setModelFailed(true);
+  };
+
+  const stopLoop = () => {
+    const { kind, id } = loopRef.current;
+    const v = videoRef.current;
+    if (kind === 'vfc' && v && typeof v.cancelVideoFrameCallback === 'function') v.cancelVideoFrameCallback(id);
+    if (kind === 'raf') cancelAnimationFrame(id);
+    loopRef.current = { kind: null, id: null };
+  };
 
   useEffect(() => {
-    const initModel = async () => {
-      if (globalPoseLandmarker) { 
-        setIsModelLoaded(true); 
-        return; 
-      }
-      await preloadAIModel();
-      if (globalPoseLandmarker) {
-        setIsModelLoaded(true);
-      } else {
-        console.error('AI model failed to load');
-      }
-    };
-    initModel();
-    return () => { if (requestRef.current) cancelAnimationFrame(requestRef.current); };
+    let alive = true;
+    if (!globalPoseLandmarker) {
+      preloadAIModel().then((ok) => {
+        if (!alive) return;
+        if (ok && globalPoseLandmarker) setIsModelLoaded(true);
+        else setModelFailed(true);
+      });
+    }
+    return () => { alive = false; isAnalyzingRef.current = false; stopLoop(); };
   }, []);
 
   // videoSrc（動画ファイルの Blob URL）のメモリ解放
@@ -99,11 +77,26 @@ const VideoEvaluation = () => {
     return () => { document.body.style.overflow = 'unset'; };
   }, [showInstructions]);
 
+  // 解析中に画面ロックやアプリ切り替えで動画が止まったら、戻ってきたときに再開する
+  // （以前は一時停止＝終了とみなし、途中までのデータで結果に進んでいた）
+  useEffect(() => {
+    const onVisible = () => {
+      const v = videoRef.current;
+      if (document.visibilityState === 'visible' && isAnalyzingRef.current && v && v.paused && !v.ended) {
+        v.play().catch(() => {});
+      }
+    };
+    document.addEventListener('visibilitychange', onVisible);
+    return () => document.removeEventListener('visibilitychange', onVisible);
+  }, []);
+
   const handleFileChange = (e) => {
     const file = e.target.files[0];
+    e.target.value = '';   // 同じファイルを選び直しても反応するように
     if (file) {
-      // 解析中に別動画を選択した場合: RAF を止めて isProcessing もリセット
-      if (requestRef.current) cancelAnimationFrame(requestRef.current);
+      // 解析中に別動画を選択した場合: ループを止めて isProcessing もリセット
+      isAnalyzingRef.current = false;
+      stopLoop();
       setIsProcessing(false);
       setVideoSrc(prev => {
         if (prev) URL.revokeObjectURL(prev);
@@ -115,7 +108,7 @@ const VideoEvaluation = () => {
   };
 
   const resetStats = () => {
-    statsRef.current = { totalFrames: 0, tiltValues: [], bpmValues: [], lastY: -1, isMovingDown: false, peakY: 0, lastCompTime: 0, compressions: 0, recentBpms: [] };
+    statsRef.current = newStats();
     setDebugData({ tilt: 0, compressions: 0 });
     isAnalyzingRef.current = false;
   };
@@ -124,7 +117,10 @@ const VideoEvaluation = () => {
     if (!videoRef.current || !globalPoseLandmarker) return;
     setIsProcessing(true);
     isAnalyzingRef.current = true;
+    statsRef.current = newStats();
+    perfRef.current = { procEma: 0, lastMediaTime: -1, frameSec: 1 / 30, lastUi: 0, skipFactor: 1 };
     const video = videoRef.current;
+    video.playbackRate = 1;
 
     // 動画が十分バッファされるまで待つ（readyState 3以上 = HAVE_FUTURE_DATA）
     // video.load() は呼ばない: preload="auto" で既にバッファ済みの場合に再ロードが起きて逆効果
@@ -146,6 +142,7 @@ const VideoEvaluation = () => {
         timeoutId = setTimeout(onReady, 5000);
       });
     }
+    if (!isAnalyzingRef.current) return;   // 待っている間に別の動画が選ばれた
 
     // 動画の先頭フレームを表示してから解析開始
     video.currentTime = 0;
@@ -156,52 +153,94 @@ const VideoEvaluation = () => {
         resolve();
       }, { once: true });
     });
+    if (!isAnalyzingRef.current) return;
 
     // この動画でも 1 回ウォームアップ推論しておく（GPU パイプラインを完全に温める）
     try {
-      globalPoseLandmarker.detectForVideo(video, performance.now());
-    } catch (_) {}
+      globalPoseLandmarker.detectForVideo(video, nextDetectTs(nowMs()));
+    } catch { /* ウォームアップの失敗は解析に影響しない */ }
+
+    // 推論に渡すタイムスタンプ = 解析開始時刻 + 動画内の時刻。
+    // 動画の時間軸で渡すので、再生を遅くしても動きの速さの解釈がずれない。
+    const tsBase = getLastDetectTs() + 1000;
+    video.onended = () => { if (isAnalyzingRef.current) finalizeAnalysis(); };
 
     try {
       await video.play();
-      requestRef.current = requestAnimationFrame(predictLoop);
     } catch (e) {
       console.warn('Video play blocked:', e);
       isAnalyzingRef.current = false;
       setIsProcessing(false);
-    }
-  };
-
-  const predictLoop = () => {
-    const video = videoRef.current;
-    if (!video || !globalPoseLandmarker || !isAnalyzingRef.current) return;
-    
-    // Check if video is ready to be processed
-    if (video.readyState < 2 || video.videoWidth === 0) {
-      requestRef.current = requestAnimationFrame(predictLoop);
       return;
     }
 
-    // 同期精度の向上: 100%に確実に到達させる
-    const duration = video.duration && isFinite(video.duration) ? video.duration : 1;
-    const p = Math.min(100, (video.currentTime / duration) * 100);
-    setProgress(isNaN(p) ? 0 : p);
-
-    if (video.paused || video.ended) { 
-      setProgress(100); // 確実に100%にする
-      finalizeAnalysis(); 
-      return; 
+    // 1コマ表示されるごとに1回だけ推論する（requestVideoFrameCallback）。
+    // 未対応ブラウザは rAF で回し、動画時刻が進んでいないコマ（同じコマ）は推論しない。
+    if (typeof video.requestVideoFrameCallback === 'function') {
+      const onFrame = (_now, meta) => {
+        if (!isAnalyzingRef.current) return;
+        analyzeFrame(meta.mediaTime, tsBase);
+        loopRef.current = { kind: 'vfc', id: video.requestVideoFrameCallback(onFrame) };
+      };
+      loopRef.current = { kind: 'vfc', id: video.requestVideoFrameCallback(onFrame) };
+    } else {
+      const onTick = () => {
+        if (!isAnalyzingRef.current) return;
+        analyzeFrame(video.currentTime, tsBase);
+        loopRef.current = { kind: 'raf', id: requestAnimationFrame(onTick) };
+      };
+      loopRef.current = { kind: 'raf', id: requestAnimationFrame(onTick) };
     }
-    
+  };
+
+  // ── 1コマ解析 ───────────────────────────────────────────────────────────────
+  const analyzeFrame = (mediaTime, tsBase) => {
+    const video = videoRef.current;
+    const lm = globalPoseLandmarker;
+    if (!video || !lm || video.readyState < 2 || video.videoWidth === 0) return;
+
+    const perf = perfRef.current;
+    if (mediaTime <= perf.lastMediaTime) return;           // 同じコマは推論しない
+    const gap = perf.lastMediaTime >= 0 ? mediaTime - perf.lastMediaTime : 0;
+    // コマ間隔は「観測した最短の間隔」（ただし 1/30 秒以下）。平均を取ると、飛ばしたコマの
+    // 2コマ分の間隔まで学習してしまい「間に合っている」と誤判定する。60fps 動画なら 1/60 を覚える。
+    if (gap > 1 / 240) perf.frameSec = Math.min(perf.frameSec, gap);
+    const skipped = gap > perf.frameSec * 1.5;   // 前のコマから2コマ以上進んだ＝取りこぼした
+    perf.lastMediaTime = mediaTime;
+
+    const t0 = nowMs();
     try {
-      const results = globalPoseLandmarker.detectForVideo(video, performance.now());
+      const results = lm.detectForVideo(video, nextDetectTs(tsBase + mediaTime * 1000));
       if (results.landmarks && results.landmarks.length > 0) {
-        processFrame(results.landmarks[0], video.currentTime);
+        processFrame(results.landmarks[0], mediaTime);
       }
     } catch (e) {
       console.warn("MediaPipe inference error:", e);
     }
-    requestRef.current = requestAnimationFrame(predictLoop);
+    const procMs = nowMs() - t0;
+
+    // 推論がコマの間隔に間に合わないと、間のコマを飛ばしてしまう（遅い端末ほど結果が変わる原因）。
+    // 処理時間に合わせて再生を遅くし、すべてのコマを解析する。速い端末では等速のまま。
+    perf.procEma = perf.procEma ? 0.85 * perf.procEma + 0.15 * procMs : procMs;
+    // 処理時間の見積もりだけでは描画・デコードの負荷が入らないので、実際に取りこぼしたら
+    // その場で一段遅くし、取りこぼさない状態が続けば少しずつ戻す。
+    perf.skipFactor = skipped
+      ? Math.max(0.5, (perf.skipFactor ?? 1) * 0.85)
+      : Math.min(1, (perf.skipFactor ?? 1) * 1.01);
+    const budgetMs = perf.frameSec * 1000 * 0.8;
+    const target = Math.max(MIN_RATE, Math.min(1, (budgetMs / perf.procEma) * perf.skipFactor));
+    const rate = Math.round(target * 20) / 20;              // 0.05 刻み（細かく変えると再生がぎくしゃくする）
+    if (Math.abs(rate - video.playbackRate) >= 0.05) video.playbackRate = rate;
+
+    // 画面の更新は間引く（毎コマ React を描き直すと、それ自体が重さの原因になる）
+    const now = nowMs();
+    if (now - perf.lastUi >= UI_UPDATE_MS) {
+      perf.lastUi = now;
+      const duration = video.duration && isFinite(video.duration) ? video.duration : 1;
+      setProgress(Math.min(100, (mediaTime / duration) * 100));
+      const s = statsRef.current;
+      setDebugData({ tilt: Math.round(s.tilt), compressions: s.compressions });
+    }
   };
 
   const processFrame = (landmarks, videoTime) => {
@@ -210,16 +249,21 @@ const VideoEvaluation = () => {
     const video = videoRef.current;
     if (!canvas || !video) return;
 
-    if (canvas.width !== video.videoWidth) {
-      canvas.width = video.videoWidth; canvas.height = video.videoHeight;
+    // 骨格を描くキャンバスは表示に足りる大きさに抑える（動画と同じ解像度にしない）。
+    // 座標は 0〜1 の割合なので、縮めても位置はずれない。
+    const scale = Math.min(1, OVERLAY_MAX_PX / Math.max(video.videoWidth, video.videoHeight));
+    const cw = Math.round(video.videoWidth * scale);
+    const ch = Math.round(video.videoHeight * scale);
+    if (canvas.width !== cw || canvas.height !== ch) {
+      canvas.width = cw; canvas.height = ch;
     }
     const ctx = canvas.getContext('2d');
-    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    ctx.clearRect(0, 0, cw, ch);
 
-    ctx.lineWidth = 8; ctx.strokeStyle = "#3EE0C2"; ctx.lineCap = "round";
+    ctx.lineWidth = Math.max(2, 8 * scale); ctx.strokeStyle = "#3EE0C2"; ctx.lineCap = "round";
     [[11,13], [13,15], [12,14], [14,16], [11,12]].forEach(([i, j]) => {
       if (landmarks[i].visibility > 0.3 && landmarks[j].visibility > 0.3) {
-        ctx.beginPath(); ctx.moveTo(landmarks[i].x * canvas.width, landmarks[i].y * canvas.height); ctx.lineTo(landmarks[j].x * canvas.width, landmarks[j].y * canvas.height); ctx.stroke();
+        ctx.beginPath(); ctx.moveTo(landmarks[i].x * cw, landmarks[i].y * ch); ctx.lineTo(landmarks[j].x * cw, landmarks[j].y * ch); ctx.stroke();
       }
     });
 
@@ -228,35 +272,40 @@ const VideoEvaluation = () => {
 
     if (stats.lastY === -1) {
       stats.lastY = wrist.y;
+      stats.prevTime = videoTime;
       return;
     }
     const smoothedY = 0.4 * wrist.y + 0.6 * stats.lastY;
     const diff = smoothedY - stats.lastY;
     stats.lastY = smoothedY;
+    const prevDiff = stats.prevDiff, prevTime = stats.prevTime;
+    stats.prevDiff = diff;
+    stats.prevTime = videoTime;
 
     const dx = wrist.x - shoulder.x;
     const dy = wrist.y - shoulder.y;
     const currentTilt = Math.abs(Math.atan2(dx, dy) * 180 / Math.PI);
-    
-    setDebugData(prev => ({ ...prev, tilt: Math.round(currentTilt) }));
+    stats.tilt = currentTilt;
 
-    if (videoTime < 3 || videoTime > video.duration - 3) return;
-
-    stats.totalFrames++;
+    if (videoTime < SKIP_SEC || videoTime > video.duration - SKIP_SEC) return;
 
     if (diff > 0.003) {
       stats.isMovingDown = true;
     } else if (stats.isMovingDown && diff < -0.001) {
-      const now = performance.now();
-      const interval = now - stats.lastCompTime;
-      
+      // 押し込みの底（差分が正から負に変わった瞬間）の時刻を、前後2コマの直線補間で求める。
+      // コマ単位のままだと間隔が 1/30 秒刻みになり、テンポが 100 / 106 のように飛び飛びになる。
+      let compTime = videoTime;
+      if (prevDiff !== null && prevDiff > 0 && prevTime !== null) {
+        compTime = prevTime + (videoTime - prevTime) * (prevDiff / (prevDiff - diff));
+      }
+      const compMs = compTime * 1000;
+      const interval = stats.lastCompTime === null ? Infinity : compMs - stats.lastCompTime;
+
       if (interval > 400) {
         stats.compressions++;
         stats.tiltValues.push(currentTilt);
-        if (stats.lastCompTime > 0) stats.bpmValues.push(60000 / interval);
-        stats.lastCompTime = now;
-        
-        setDebugData(prev => ({ ...prev, compressions: stats.compressions }));
+        if (stats.lastCompTime !== null) stats.bpmValues.push(60000 / interval);
+        stats.lastCompTime = compMs;
       }
       stats.isMovingDown = false;
     }
@@ -271,19 +320,25 @@ const VideoEvaluation = () => {
 
   const finalizeAnalysis = () => {
     isAnalyzingRef.current = false;
+    stopLoop();
+    const video = videoRef.current;
+    if (video) { video.onended = null; video.playbackRate = 1; }
+    setProgress(100);
     setIsProcessing(false);
     const s = statsRef.current;
-    const medianBpm = getMedian(s.bpmValues);
-    const medianTilt = getMedian(s.tiltValues);
-    
+    // 判定は画面に出す数字（四捨五入後）で行う。丸める前で判定すると
+    // 「100回/分」と表示しているのに 99.6 で NG になる、といった食い違いが起きる。
+    const medianBpm = Math.round(getMedian(s.bpmValues));
+    const medianTilt = Math.round(getMedian(s.tiltValues));
+
     const scoreData = {
       compressions: s.compressions,
-      medianBpm: Math.round(medianBpm),
-      medianTilt: Math.round(medianTilt),
+      medianBpm,
+      medianTilt,
       isBpmOk: medianBpm >= 100 && medianBpm <= 120,
       isTiltOk: medianTilt <= 20
     };
-    navigate('/result', { state: { mode: 'video_eval', scoreData, bpm: Math.round(medianBpm), isFinished: true } });
+    navigate('/result', { state: { mode: 'video_eval', scoreData, bpm: medianBpm, isFinished: true } });
   };
 
   return (
@@ -404,17 +459,31 @@ const VideoEvaluation = () => {
               <canvas ref={canvasRef} style={{ position: 'absolute', inset: 0, width: '100%', height: '100%', objectFit: 'contain', pointerEvents: 'none' }} />
               
               {!isModelLoaded && (
-                <div style={{ position: 'absolute', inset: 0, background: 'rgba(0,0,0,0.7)', display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', color: 'white', zIndex: 10 }}>
-                  <Loader2 className="spinning" size={48} style={{ marginBottom: '16px' }} />
-                  <p style={{ fontWeight: 900, fontSize: '1.2rem', marginBottom: '8px' }}>AIモデルを準備中...</p>
-                  <p style={{ fontSize: '0.9rem', opacity: 0.8 }}>そのままお待ちください</p>
+                <div style={{ position: 'absolute', inset: 0, background: 'rgba(0,0,0,0.7)', display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', color: 'white', zIndex: 10, padding: '16px', textAlign: 'center' }}>
+                  {modelFailed ? (
+                    <>
+                      <AlertCircle size={44} color="#FCA5A5" style={{ marginBottom: '12px' }} />
+                      <p style={{ fontWeight: 900, fontSize: '1.1rem', marginBottom: '8px' }}>AIモデルを読み込めませんでした</p>
+                      <p style={{ fontSize: '0.85rem', opacity: 0.85, marginBottom: '14px' }}>通信状況を確認して、もう一度お試しください</p>
+                      <button className="btn-pop" onClick={loadModel} style={{ fontSize: '1rem', padding: '10px 22px' }}>
+                        <RotateCcw size={18} /> もう一度読み込む
+                      </button>
+                    </>
+                  ) : (
+                    <>
+                      <Loader2 className="spinning" size={48} style={{ marginBottom: '16px' }} />
+                      <p style={{ fontWeight: 900, fontSize: '1.2rem', marginBottom: '8px' }}>AIモデルを準備中...</p>
+                      <p style={{ fontSize: '0.9rem', opacity: 0.8 }}>そのままお待ちください</p>
+                    </>
+                  )}
                 </div>
               )}
 
               {isProcessing && (
                 <div style={{ position: 'absolute', bottom: '20px', left: '20px', right: '20px', zIndex: 20 }}>
                   <div style={{ height: '8px', background: 'rgba(255,255,255,0.2)', borderRadius: '4px', overflow: 'hidden', marginBottom: '8px' }}>
-                    <motion.div initial={{ width: 0 }} animate={{ width: `${progress}%` }} style={{ height: '100%', background: 'var(--secondary)' }} />
+                    {/* 幅ではなく transform で伸ばす。推論でメインスレッドが詰まっていても滑らかに動く */}
+                    <div style={{ width: '100%', height: '100%', background: 'var(--secondary)', transformOrigin: 'left center', transform: `scaleX(${progress / 100})`, transition: 'transform 0.25s linear' }} />
                   </div>
                   <div style={{ color: 'white', fontSize: '0.75rem', fontWeight: 900, textAlign: 'center' }}>解析中: {Math.round(progress)}%</div>
                 </div>
@@ -434,7 +503,7 @@ const VideoEvaluation = () => {
           {videoSrc && !isProcessing && (
             isModelLoaded ? (
               <button className="btn-pop" onClick={startAnalysis}>解析を開始</button>
-            ) : (
+            ) : modelFailed ? null : (   // 失敗時の再読み込みボタンは動画の上に出している
               <button className="btn-pop" style={{ opacity: 0.6, cursor: 'not-allowed' }} disabled>
                 <Loader2 className="spinning" size={20} style={{ display: 'inline-block', verticalAlign: 'middle', marginRight: '8px' }} />
                 AI準備中...
