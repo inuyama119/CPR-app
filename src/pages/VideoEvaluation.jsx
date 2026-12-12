@@ -21,6 +21,7 @@ const VideoEvaluation = () => {
   const [isProcessing, setIsProcessing] = useState(false);
   const [isModelLoaded, setIsModelLoaded] = useState(!!globalPoseLandmarker);
   const [modelFailed, setModelFailed] = useState(false);
+  const [videoError, setVideoError] = useState(null);   // 動画を読み込めない・再生できないときの案内
   const [progress, setProgress] = useState(0);
   const [debugData, setDebugData] = useState({ tilt: 0, compressions: 0 });
   const [showInstructions, setShowInstructions] = useState(true);
@@ -92,15 +93,19 @@ const VideoEvaluation = () => {
 
   const handleFileChange = (e) => {
     const file = e.target.files[0];
-    e.target.value = '';   // 同じファイルを選び直しても反応するように
+    // 注意: ここで e.target.value = '' としてはいけない。iPhone では写真ライブラリの動画が
+    // 一時ファイルとして渡され、入力欄を空にするとそのファイルが読めなくなり、動画が表示も再生もされなくなる。
     if (file) {
       // 解析中に別動画を選択した場合: ループを止めて isProcessing もリセット
       isAnalyzingRef.current = false;
       stopLoop();
       setIsProcessing(false);
+      setVideoError(null);
+      // Blob URL はこの場（ファイルが確実に読める時点）で作る。setState の中で作ると次の描画まで遅れる
+      const url = URL.createObjectURL(file);
       setVideoSrc(prev => {
         if (prev) URL.revokeObjectURL(prev);
-        return URL.createObjectURL(file);
+        return url;
       });
       resetStats();
       setProgress(0);
@@ -121,6 +126,22 @@ const VideoEvaluation = () => {
     perfRef.current = { procEma: 0, lastMediaTime: -1, frameSec: 1 / 30, lastUi: 0, skipFactor: 1 };
     const video = videoRef.current;
     video.playbackRate = 1;
+    setVideoError(null);
+
+    // iPhone は再生を始めるまで動画を読み込まないことがある。また、待ち時間のあとに play() すると
+    // 「タップによる再生」と見なされず拒まれることがある。そこでタップの中ですぐ再生を始め、
+    // 読み込みが進んだら一旦止めて先頭に戻してから解析する。
+    try {
+      await video.play();
+      video.pause();
+    } catch (e) {
+      console.warn('Video play blocked:', e);
+      isAnalyzingRef.current = false;
+      setIsProcessing(false);
+      setVideoError(`動画を再生できませんでした（${e?.name || 'エラー'}）。低電力モードがオンの場合はオフにするか、別の動画でお試しください`);
+      return;
+    }
+    if (!isAnalyzingRef.current) return;
 
     // 動画が十分バッファされるまで待つ（readyState 3以上 = HAVE_FUTURE_DATA）
     // video.load() は呼ばない: preload="auto" で既にバッファ済みの場合に再ロードが起きて逆効果
@@ -170,7 +191,9 @@ const VideoEvaluation = () => {
     } catch (e) {
       console.warn('Video play blocked:', e);
       isAnalyzingRef.current = false;
+      video.onended = null;
       setIsProcessing(false);
+      setVideoError(`動画を再生できませんでした（${e?.name || 'エラー'}）。もう一度「解析を開始」を押してください`);
       return;
     }
 
@@ -191,6 +214,22 @@ const VideoEvaluation = () => {
       };
       loopRef.current = { kind: 'raf', id: requestAnimationFrame(onTick) };
     }
+
+    // 見張り: 再生を始めて 5 秒たっても1コマも解析できていなければ、止まっている理由を表示する
+    // （iPhone で「解析が進まない」ときに、どこで止まっているかを画面から読み取れるように）
+    const watchedVideo = video;
+    setTimeout(() => {
+      if (!isAnalyzingRef.current || videoRef.current !== watchedVideo) return;
+      if (perfRef.current.lastMediaTime >= 0) return;   // 解析は進んでいる
+      // 止める前の状態を記録する（止めた後だと必ず「停止」と出てしまう）
+      const st = `状態: 読込${watchedVideo.readyState}・再生${watchedVideo.paused ? '停止' : '中'}・位置${watchedVideo.currentTime.toFixed(1)}秒・幅${watchedVideo.videoWidth}・${typeof watchedVideo.requestVideoFrameCallback === 'function' ? 'VFC' : 'RAF'}`;
+      isAnalyzingRef.current = false;
+      stopLoop();
+      watchedVideo.onended = null;
+      watchedVideo.pause();
+      setIsProcessing(false);
+      setVideoError(`解析が始まりませんでした。もう一度「解析を開始」を押してください（${st}）`);
+    }, 5000);
   };
 
   // ── 1コマ解析 ───────────────────────────────────────────────────────────────
@@ -455,7 +494,9 @@ const VideoEvaluation = () => {
         <div style={{ position: 'relative', width: '100%', maxWidth: '800px', aspectRatio: '16/9', background: '#000', borderRadius: '24px', overflow: 'hidden' }}>
           {videoSrc ? (
             <>
-              <video ref={videoRef} src={videoSrc} style={{ width: '100%', height: '100%', objectFit: 'contain' }} playsInline muted preload="auto" />
+              {/* #t=0.001 … iPhone は動画を読み込んでも再生前は真っ黒のことがあるため、先頭の1コマを表示させる */}
+              <video ref={videoRef} src={`${videoSrc}#t=0.001`} style={{ width: '100%', height: '100%', objectFit: 'contain' }} playsInline muted preload="auto"
+                onError={(e) => setVideoError(`この動画を読み込めませんでした（コード${e.currentTarget.error?.code ?? '-'}）。もう一度「動画を選択」から選び直してください`)} />
               <canvas ref={canvasRef} style={{ position: 'absolute', inset: 0, width: '100%', height: '100%', objectFit: 'contain', pointerEvents: 'none' }} />
               
               {!isModelLoaded && (
@@ -476,6 +517,13 @@ const VideoEvaluation = () => {
                       <p style={{ fontSize: '0.9rem', opacity: 0.8 }}>そのままお待ちください</p>
                     </>
                   )}
+                </div>
+              )}
+
+              {videoError && !isProcessing && (
+                <div role="alert" style={{ position: 'absolute', inset: 0, background: 'rgba(0,0,0,0.75)', display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', color: 'white', zIndex: 15, padding: '20px', textAlign: 'center', gap: '10px' }}>
+                  <AlertCircle size={36} color="#FCA5A5" />
+                  <p style={{ fontWeight: 900, fontSize: '0.95rem', lineHeight: 1.6, margin: 0 }}>{videoError}</p>
                 </div>
               )}
 
