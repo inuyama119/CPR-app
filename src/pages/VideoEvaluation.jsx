@@ -7,9 +7,11 @@ import { globalPoseLandmarker, preloadAIModel, nextDetectTs, getLastDetectTs, no
 // ── 解析の設定 ────────────────────────────────────────────────────────────────
 const UI_UPDATE_MS   = 250;   // 進捗・傾き・回数の画面更新は 1 秒に 4 回まで
 const OVERLAY_MAX_PX = 720;   // 骨格を描く透明キャンバスの長辺の上限（4K 動画でも表示には十分）
-const MIN_RATE       = 0.25;  // 推論が追いつかないときに再生を遅くする下限
+const RATE_STEPS     = [1, 0.75, 0.5, 0.35, 0.25];  // 解析が追いつかないときに選ぶ再生速度の段（細かく変えない）
+const RATE_CALIBRATE_SAMPLES = 8;   // 最初の何回分の処理時間で再生速度を決めるか（最初の2回は準備の重さが乗るので除く）
 const SKIP_SEC       = 3;     // 動画の最初と最後の 3 秒は数えない（構え・片付け）
-const WARMUP_SEC     = 0.5;   // 数え始める少し前から解析し、手首の動きのならし（平滑化）を落ち着かせる
+const WARMUP_SEC     = 1.0;   // 数え始める 1 秒前から解析する。手首の動きのならし（平滑化）と、
+                               // 再生速度の決定・調整を、数える区間に入る前に済ませるため
 const MIN_COMPRESSIONS = 5;   // これ未満しか圧迫を検出できなければ「計測できなかった」として扱う
 const SAMPLE_SEC     = 1 / 15; // 解析の間隔（動画の時間で）。30fps 動画なら 1コマおき
                                // 6本の測定用動画で、全コマ解析とほぼ同じ回数・テンポになることを確認済み
@@ -40,7 +42,7 @@ const VideoEvaluation = () => {
   const isAnalyzingRef = useRef(false);
   const fileInfoRef = useRef('');   // 選んだ動画の形式・サイズ（エラー表示用）
   // 再生速度の自動調整に使う値
-  const perfRef = useRef({ procEma: 0, lastMediaTime: -1, lastSeenTime: -1, frameSec: 1 / 30, lastUi: 0, skipFactor: 1, lastFrameAt: 0, startAt: 0 });
+  const perfRef = useRef({ procEma: 0, lastMediaTime: -1, lastSeenTime: -1, frameSec: 1 / 30, lastUi: 0, samples: 0, rateIdx: 0, skipTimes: [], calib: [], lastRateChangeAt: 0, lastFrameAt: 0, startAt: 0 });
 
   const loadModel = async () => {
     setModelFailed(false);
@@ -136,7 +138,7 @@ const VideoEvaluation = () => {
     isAnalyzingRef.current = true;
     const runId = ++runIdRef.current;
     statsRef.current = newStats();
-    perfRef.current = { procEma: 0, lastMediaTime: -1, lastSeenTime: -1, frameSec: 1 / 30, lastUi: 0, skipFactor: 1, lastFrameAt: 0, startAt: 0 };
+    perfRef.current = { procEma: 0, lastMediaTime: -1, lastSeenTime: -1, frameSec: 1 / 30, lastUi: 0, samples: 0, rateIdx: 0, skipTimes: [], calib: [], lastRateChangeAt: 0, lastFrameAt: 0, startAt: 0 };
     const video = videoRef.current;
     video.playbackRate = 1;
     setVideoError(null);
@@ -308,18 +310,34 @@ const VideoEvaluation = () => {
     }
     const procMs = nowMs() - t0;
 
-    // 解析が間隔に間に合わないと取りこぼしてしまう（遅い端末ほど結果が変わる原因）。
-    // 処理時間に合わせて再生を遅くする。速い端末では等速のまま。
+    // 解析が間隔に間に合わないと取りこぼしてしまう（遅い端末ほど結果が変わる原因）ので、
+    // 処理時間に合わせて再生を遅くする。ただし速度を細かく上げ下げすると動きが揺れてかくつく
+    // （以前は 1 秒に約 3 回変わっていた）。そこで:
+    //   ・最初の RATE_CALIBRATE_SAMPLES 回（数えない助走区間）で処理時間を測り、決まった段から1つ選ぶ
+    //   ・その後は、1.5 秒以内に 2 回取りこぼしたときだけ一段下げる（上げ直しはしない）
     perf.procEma = perf.procEma ? 0.85 * perf.procEma + 0.15 * procMs : procMs;
-    // 処理時間の見積もりだけでは描画・デコードの負荷が入らないので、実際に取りこぼしたら
-    // その場で一段遅くし、取りこぼさない状態が続けば少しずつ戻す。
-    perf.skipFactor = skipped
-      ? Math.max(0.5, (perf.skipFactor ?? 1) * 0.85)
-      : Math.min(1, (perf.skipFactor ?? 1) * 1.01);
-    const budgetMs = SAMPLE_SEC * 1000 * 0.8;
-    const target = Math.max(MIN_RATE, Math.min(1, (budgetMs / perf.procEma) * perf.skipFactor));
-    const rate = Math.round(target * 20) / 20;              // 0.05 刻み（細かく変えると再生がぎくしゃくする）
-    if (Math.abs(rate - video.playbackRate) >= 0.05) video.playbackRate = rate;
+    perf.samples += 1;
+    if (perf.samples > 2) perf.calib.push(procMs);   // 最初の2回は準備の重さが乗るので見積もりに使わない
+    const now0 = nowMs();
+    if (perf.samples === RATE_CALIBRATE_SAMPLES) {
+      // 見積もりは中央値。描画やデコードの分も見込んで、間隔の 65% に収まる速さを選ぶ
+      const sorted = [...perf.calib].sort((a, b) => a - b);
+      const typical = sorted[sorted.length >> 1] || perf.procEma;
+      const fit = (SAMPLE_SEC * 1000 * 0.65) / typical;   // この速さなら間に合う、という上限
+      const idx = RATE_STEPS.findIndex(r => r <= fit);
+      perf.rateIdx = idx < 0 ? RATE_STEPS.length - 1 : idx;
+      perf.lastRateChangeAt = now0;
+      video.playbackRate = RATE_STEPS[perf.rateIdx];
+    } else if (perf.samples > RATE_CALIBRATE_SAMPLES && skipped && now0 - perf.lastRateChangeAt > 1000) {
+      perf.skipTimes = perf.skipTimes.filter(t => now0 - t < 1500);
+      perf.skipTimes.push(now0);
+      if (perf.skipTimes.length >= 2 && perf.rateIdx < RATE_STEPS.length - 1) {
+        perf.rateIdx += 1;
+        perf.skipTimes = [];
+        perf.lastRateChangeAt = now0;
+        video.playbackRate = RATE_STEPS[perf.rateIdx];
+      }
+    }
 
     const duration = video.duration && isFinite(video.duration) ? video.duration : 0;
     const endAt = duration - SKIP_SEC;
