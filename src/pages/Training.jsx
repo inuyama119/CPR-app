@@ -288,8 +288,16 @@ const Training = () => {
         stream.getVideoTracks().forEach((tr) => {
           tr.onended = () => {
             if (streamRef.current !== stream) return;
+            stream.getTracks().forEach(t => t.stop());   // 念のため確実に手放す（止まった扱いのまま残さない）
             streamRef.current = null;
             setCamState('off');
+            // 練習中なら計測を止め、最後のテンポを表示し続けないようにする（リズム音は続ける）
+            if (runningRef.current) {
+              stopFrameLoop();
+              setBpm(null);
+              setMotionDetected(false);
+              setCameraError('カメラが止まったため計測を中断しました。「停止」してからカメラをオンにしてください');
+            }
           };
         });
         const video = videoRef.current;

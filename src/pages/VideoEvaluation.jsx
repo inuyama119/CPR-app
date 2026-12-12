@@ -10,6 +10,7 @@ const OVERLAY_MAX_PX = 720;   // 骨格を描く透明キャンバスの長辺�
 const MIN_RATE       = 0.25;  // 推論が追いつかないときに再生を遅くする下限
 const SKIP_SEC       = 3;     // 動画の最初と最後の 3 秒は数えない（構え・片付け）
 const WARMUP_SEC     = 0.5;   // 数え始める少し前から解析し、手首の動きのならし（平滑化）を落ち着かせる
+const MIN_COMPRESSIONS = 5;   // これ未満しか圧迫を検出できなければ「計測できなかった」として扱う
 const SAMPLE_SEC     = 1 / 15; // 解析の間隔（動画の時間で）。30fps 動画なら 1コマおき
                                // 6本の測定用動画で、全コマ解析とほぼ同じ回数・テンポになることを確認済み
 
@@ -20,6 +21,7 @@ const VideoEvaluation = () => {
   const inputRef = useRef(null);
   const loopRef = useRef({ kind: null, id: null });   // rVFC / rAF のハンドル
   const endTimerRef = useRef(null);                   // 解析の終わりを見張るタイマー
+  const runIdRef = useRef(0);                         // 解析の回ごとの番号（古い回の見張りが新しい回を止めないように）
 
   const [videoSrc, setVideoSrc] = useState(null);
   const [isProcessing, setIsProcessing] = useState(false);
@@ -132,6 +134,7 @@ const VideoEvaluation = () => {
     if (!videoRef.current || !globalPoseLandmarker) return;
     setIsProcessing(true);
     isAnalyzingRef.current = true;
+    const runId = ++runIdRef.current;
     statsRef.current = newStats();
     perfRef.current = { procEma: 0, lastMediaTime: -1, lastSeenTime: -1, frameSec: 1 / 30, lastUi: 0, skipFactor: 1, lastFrameAt: 0, startAt: 0 };
     const video = videoRef.current;
@@ -227,6 +230,7 @@ const VideoEvaluation = () => {
     } catch (e) {
       console.warn('Video play blocked:', e);
       isAnalyzingRef.current = false;
+      stopLoop();
       video.onended = null;
       setIsProcessing(false);
       setVideoError(`動画を再生できませんでした（${e?.name || 'エラー'}）。もう一度「解析を開始」を押してください`);
@@ -257,7 +261,7 @@ const VideoEvaluation = () => {
     // （iPhone で「解析が進まない」ときに、どこで止まっているかを画面から読み取れるように）
     const watchedVideo = video;
     setTimeout(() => {
-      if (!isAnalyzingRef.current || videoRef.current !== watchedVideo) return;
+      if (!isAnalyzingRef.current || videoRef.current !== watchedVideo || runIdRef.current !== runId) return;
       if (perfRef.current.lastMediaTime >= 0) return;   // 解析は進んでいる
       // 止める前の状態を記録する（止めた後だと必ず「停止」と出てしまう）
       const st = `状態: 読込${watchedVideo.readyState}・再生${watchedVideo.paused ? '停止' : '中'}・位置${watchedVideo.currentTime.toFixed(1)}秒・幅${watchedVideo.videoWidth}・${typeof watchedVideo.requestVideoFrameCallback === 'function' ? 'VFC' : 'RAF'}`;
@@ -421,6 +425,16 @@ const VideoEvaluation = () => {
     // 「100回/分」と表示しているのに 99.6 で NG になる、といった食い違いが起きる。
     const medianBpm = Math.round(getMedian(s.bpmValues));
     const medianTilt = Math.round(getMedian(s.tiltValues));
+
+    // 圧迫をほとんど検出できなかったとき（人が映っていない・動画が短い等）は判定せず「計測を中断」へ。
+    // データが無いと傾きの中央値が 0° になり、「20°以内＝姿勢は合格」と誤って判定されてしまう。
+    if (s.compressions < MIN_COMPRESSIONS) {
+      navigate('/result', { state: {
+        mode: 'video_eval', isAborted: true, isFinished: false,
+        scoreData: { compressions: s.compressions, medianBpm, medianTilt, isBpmOk: false, isTiltOk: false },
+      } });
+      return;
+    }
 
     const scoreData = {
       compressions: s.compressions,

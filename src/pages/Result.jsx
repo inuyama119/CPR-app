@@ -7,10 +7,8 @@ import confetti from 'canvas-confetti';
 const Result = () => {
   const location = useLocation();
   const navigate = useNavigate();
-  const { mode, scoreData, bpm, isFinished, isAborted } = location.state || { 
-    mode: 'practice', 
-    scoreData: { compressions: 0, isBpmOk: false, isTiltOk: false, medianBpm: 0, medianTilt: 0 }, 
-    bpm: 0,
+  const { scoreData, isFinished, isAborted } = location.state || {
+    scoreData: { compressions: 0, isBpmOk: false, isTiltOk: false, medianBpm: 0, medianTilt: 0 },
     isFinished: false,
     isAborted: false
   };
