@@ -32,6 +32,7 @@ const VideoEvaluation = () => {
   });
   const statsRef = useRef(newStats());
   const isAnalyzingRef = useRef(false);
+  const fileInfoRef = useRef('');   // 選んだ動画の形式・サイズ（エラー表示用）
   // 再生速度の自動調整に使う値
   const perfRef = useRef({ procEma: 0, lastMediaTime: -1, frameSec: 1 / 30, lastUi: 0, skipFactor: 1 });
 
@@ -101,6 +102,8 @@ const VideoEvaluation = () => {
       stopLoop();
       setIsProcessing(false);
       setVideoError(null);
+      // 読み込めなかったときに原因を絞れるよう、形式とサイズを覚えておく
+      fileInfoRef.current = `${file.type || '形式不明'}・${(file.size / 1048576).toFixed(1)}MB`;
       // Blob URL はこの場（ファイルが確実に読める時点）で作る。setState の中で作ると次の描画まで遅れる
       const url = URL.createObjectURL(file);
       setVideoSrc(prev => {
@@ -494,9 +497,17 @@ const VideoEvaluation = () => {
         <div style={{ position: 'relative', width: '100%', maxWidth: '800px', aspectRatio: '16/9', background: '#000', borderRadius: '24px', overflow: 'hidden' }}>
           {videoSrc ? (
             <>
-              {/* #t=0.001 … iPhone は動画を読み込んでも再生前は真っ黒のことがあるため、先頭の1コマを表示させる */}
-              <video ref={videoRef} src={`${videoSrc}#t=0.001`} style={{ width: '100%', height: '100%', objectFit: 'contain' }} playsInline muted preload="auto"
-                onError={(e) => setVideoError(`この動画を読み込めませんでした（コード${e.currentTarget.error?.code ?? '-'}）。もう一度「動画を選択」から選び直してください`)} />
+              {/* 注意: src に「#t=0.001」を付けてはいけない。iPhone の Safari は Blob URL に
+                  この指定が付くと読み込めず、コード4（形式に未対応）になる。
+                  先頭の1コマは、動画の情報が読めた時点で 0.001 秒へ移動して表示する。 */}
+              <video ref={videoRef} src={videoSrc} style={{ width: '100%', height: '100%', objectFit: 'contain' }} playsInline muted preload="auto"
+                onLoadedMetadata={(e) => {
+                  const v = e.currentTarget;
+                  if (!isAnalyzingRef.current && v.currentTime === 0) {
+                    try { v.currentTime = 0.001; } catch { /* 表示のための移動なので失敗しても続行 */ }
+                  }
+                }}
+                onError={(e) => setVideoError(`この動画を読み込めませんでした（コード${e.currentTarget.error?.code ?? '-'}・${fileInfoRef.current}）。もう一度「動画を選択」から選び直してください`)} />
               <canvas ref={canvasRef} style={{ position: 'absolute', inset: 0, width: '100%', height: '100%', objectFit: 'contain', pointerEvents: 'none' }} />
               
               {!isModelLoaded && (
