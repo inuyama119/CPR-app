@@ -16,6 +16,7 @@ const VideoEvaluation = () => {
   const canvasRef = useRef(null);
   const inputRef = useRef(null);
   const loopRef = useRef({ kind: null, id: null });   // rVFC / rAF のハンドル
+  const endTimerRef = useRef(null);                   // 解析の終わりを見張るタイマー
 
   const [videoSrc, setVideoSrc] = useState(null);
   const [isProcessing, setIsProcessing] = useState(false);
@@ -34,7 +35,7 @@ const VideoEvaluation = () => {
   const isAnalyzingRef = useRef(false);
   const fileInfoRef = useRef('');   // 選んだ動画の形式・サイズ（エラー表示用）
   // 再生速度の自動調整に使う値
-  const perfRef = useRef({ procEma: 0, lastMediaTime: -1, frameSec: 1 / 30, lastUi: 0, skipFactor: 1 });
+  const perfRef = useRef({ procEma: 0, lastMediaTime: -1, frameSec: 1 / 30, lastUi: 0, skipFactor: 1, lastFrameAt: 0 });
 
   const loadModel = async () => {
     setModelFailed(false);
@@ -49,6 +50,9 @@ const VideoEvaluation = () => {
     if (kind === 'vfc' && v && typeof v.cancelVideoFrameCallback === 'function') v.cancelVideoFrameCallback(id);
     if (kind === 'raf') cancelAnimationFrame(id);
     loopRef.current = { kind: null, id: null };
+    clearInterval(endTimerRef.current);
+    endTimerRef.current = null;
+    if (v) v.onpause = null;
   };
 
   useEffect(() => {
@@ -126,7 +130,7 @@ const VideoEvaluation = () => {
     setIsProcessing(true);
     isAnalyzingRef.current = true;
     statsRef.current = newStats();
-    perfRef.current = { procEma: 0, lastMediaTime: -1, frameSec: 1 / 30, lastUi: 0, skipFactor: 1 };
+    perfRef.current = { procEma: 0, lastMediaTime: -1, frameSec: 1 / 30, lastUi: 0, skipFactor: 1, lastFrameAt: 0 };
     const video = videoRef.current;
     video.playbackRate = 1;
     setVideoError(null);
@@ -187,7 +191,29 @@ const VideoEvaluation = () => {
     // 推論に渡すタイムスタンプ = 解析開始時刻 + 動画内の時刻。
     // 動画の時間軸で渡すので、再生を遅くしても動きの速さの解釈がずれない。
     const tsBase = getLastDetectTs() + 1000;
-    video.onended = () => { if (isAnalyzingRef.current) finalizeAnalysis(); };
+    // 終了の判定。iPhone の Safari は撮影した動画を最後のコマまで再生しても ended を出さずに
+    // 止まることがある（記録上の長さが最後のコマより少し長い）。そこで次のどれかで終わりとみなす:
+    //   ・ended が来た
+    //   ・終わりの 0.5 秒以内で一時停止した
+    //   ・終わりの 1 秒以内で、1.5 秒以上新しいコマが来ない（画面が表示中のときだけ）
+    // 途中での一時停止（画面ロックなど）は終わりとみなさず、画面に戻ったときに再開する。
+    // 最後の 3 秒は回数に数えないので、少し手前で終えても結果は変わらない。
+    const finishIfDone = () => {
+      if (!isAnalyzingRef.current || videoRef.current !== video) return;
+      const dur = video.duration;
+      if (!isFinite(dur) || dur <= 0) return;
+      const pos = Math.max(video.currentTime, perfRef.current.lastMediaTime);
+      const stalled = nowMs() - (perfRef.current.lastFrameAt || 0) > 1500;
+      if (video.ended
+        || (video.paused && pos >= dur - 0.5)
+        || (stalled && pos >= dur - 1.0 && document.visibilityState === 'visible')) {
+        finalizeAnalysis();
+      }
+    };
+    video.onended = finishIfDone;
+    video.onpause = finishIfDone;
+    clearInterval(endTimerRef.current);
+    endTimerRef.current = setInterval(finishIfDone, 500);
 
     try {
       await video.play();
@@ -249,6 +275,7 @@ const VideoEvaluation = () => {
     if (gap > 1 / 240) perf.frameSec = Math.min(perf.frameSec, gap);
     const skipped = gap > perf.frameSec * 1.5;   // 前のコマから2コマ以上進んだ＝取りこぼした
     perf.lastMediaTime = mediaTime;
+    perf.lastFrameAt = nowMs();
 
     const t0 = nowMs();
     try {
