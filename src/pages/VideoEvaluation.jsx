@@ -9,6 +9,9 @@ const UI_UPDATE_MS   = 250;   // 進捗・傾き・回数の画面更新は 1 �
 const OVERLAY_MAX_PX = 720;   // 骨格を描く透明キャンバスの長辺の上限（4K 動画でも表示には十分）
 const MIN_RATE       = 0.25;  // 推論が追いつかないときに再生を遅くする下限
 const SKIP_SEC       = 3;     // 動画の最初と最後の 3 秒は数えない（構え・片付け）
+const WARMUP_SEC     = 0.5;   // 数え始める少し前から解析し、手首の動きのならし（平滑化）を落ち着かせる
+const SAMPLE_SEC     = 1 / 15; // 解析の間隔（動画の時間で）。30fps 動画なら 1コマおき
+                               // 6本の測定用動画で、全コマ解析とほぼ同じ回数・テンポになることを確認済み
 
 const VideoEvaluation = () => {
   const navigate = useNavigate();
@@ -35,7 +38,7 @@ const VideoEvaluation = () => {
   const isAnalyzingRef = useRef(false);
   const fileInfoRef = useRef('');   // 選んだ動画の形式・サイズ（エラー表示用）
   // 再生速度の自動調整に使う値
-  const perfRef = useRef({ procEma: 0, lastMediaTime: -1, frameSec: 1 / 30, lastUi: 0, skipFactor: 1, lastFrameAt: 0 });
+  const perfRef = useRef({ procEma: 0, lastMediaTime: -1, lastSeenTime: -1, frameSec: 1 / 30, lastUi: 0, skipFactor: 1, lastFrameAt: 0, startAt: 0 });
 
   const loadModel = async () => {
     setModelFailed(false);
@@ -130,7 +133,7 @@ const VideoEvaluation = () => {
     setIsProcessing(true);
     isAnalyzingRef.current = true;
     statsRef.current = newStats();
-    perfRef.current = { procEma: 0, lastMediaTime: -1, frameSec: 1 / 30, lastUi: 0, skipFactor: 1, lastFrameAt: 0 };
+    perfRef.current = { procEma: 0, lastMediaTime: -1, lastSeenTime: -1, frameSec: 1 / 30, lastUi: 0, skipFactor: 1, lastFrameAt: 0, startAt: 0 };
     const video = videoRef.current;
     video.playbackRate = 1;
     setVideoError(null);
@@ -172,8 +175,12 @@ const VideoEvaluation = () => {
     }
     if (!isAnalyzingRef.current) return;   // 待っている間に別の動画が選ばれた
 
-    // 動画の先頭フレームを表示してから解析開始
-    video.currentTime = 0;
+    // ① 最初の 3 秒は数えないので解析もしない。数え始める 0.5 秒前（平滑化のならし）から再生する。
+    //    数える区間が無いほど短い動画は、これまでどおり先頭から。
+    const dur0 = isFinite(video.duration) ? video.duration : 0;
+    const startAt = dur0 > SKIP_SEC * 2 ? SKIP_SEC - WARMUP_SEC : 0;
+    perfRef.current.startAt = startAt;
+    video.currentTime = startAt;
     await new Promise((resolve) => {
       const timeoutId = setTimeout(resolve, 1000); // フォールバック
       video.addEventListener('seeked', () => {
@@ -232,6 +239,7 @@ const VideoEvaluation = () => {
       const onFrame = (_now, meta) => {
         if (!isAnalyzingRef.current) return;
         analyzeFrame(meta.mediaTime, tsBase);
+        if (!isAnalyzingRef.current) return;   // 今のコマで解析が終わった
         loopRef.current = { kind: 'vfc', id: video.requestVideoFrameCallback(onFrame) };
       };
       loopRef.current = { kind: 'vfc', id: video.requestVideoFrameCallback(onFrame) };
@@ -239,6 +247,7 @@ const VideoEvaluation = () => {
       const onTick = () => {
         if (!isAnalyzingRef.current) return;
         analyzeFrame(video.currentTime, tsBase);
+        if (!isAnalyzingRef.current) return;
         loopRef.current = { kind: 'raf', id: requestAnimationFrame(onTick) };
       };
       loopRef.current = { kind: 'raf', id: requestAnimationFrame(onTick) };
@@ -268,14 +277,21 @@ const VideoEvaluation = () => {
     if (!video || !lm || video.readyState < 2 || video.videoWidth === 0) return;
 
     const perf = perfRef.current;
-    if (mediaTime <= perf.lastMediaTime) return;           // 同じコマは推論しない
-    const gap = perf.lastMediaTime >= 0 ? mediaTime - perf.lastMediaTime : 0;
+    if (mediaTime <= perf.lastSeenTime) return;            // 同じコマ
+    const seenGap = perf.lastSeenTime >= 0 ? mediaTime - perf.lastSeenTime : 0;
     // コマ間隔は「観測した最短の間隔」（ただし 1/30 秒以下）。平均を取ると、飛ばしたコマの
     // 2コマ分の間隔まで学習してしまい「間に合っている」と誤判定する。60fps 動画なら 1/60 を覚える。
-    if (gap > 1 / 240) perf.frameSec = Math.min(perf.frameSec, gap);
-    const skipped = gap > perf.frameSec * 1.5;   // 前のコマから2コマ以上進んだ＝取りこぼした
-    perf.lastMediaTime = mediaTime;
+    if (seenGap > 1 / 240) perf.frameSec = Math.min(perf.frameSec, seenGap);
+    perf.lastSeenTime = mediaTime;
     perf.lastFrameAt = nowMs();
+
+    // ② SAMPLE_SEC（1/15 秒）ごとに1回だけ解析する。30fps 動画なら 1コマおき。
+    //    半コマ分の余裕を持たせ、コマの時刻の細かなずれで1つ飛ばしてしまわないようにする。
+    const sinceLast = perf.lastMediaTime >= 0 ? mediaTime - perf.lastMediaTime : Infinity;
+    if (sinceLast < SAMPLE_SEC - perf.frameSec * 0.5) return;
+    // 予定より 3/4 コマ以上遅れた＝解析が追いつかず取りこぼした
+    const skipped = isFinite(sinceLast) && sinceLast > SAMPLE_SEC + perf.frameSec * 0.75;
+    perf.lastMediaTime = mediaTime;
 
     const t0 = nowMs();
     try {
@@ -288,28 +304,34 @@ const VideoEvaluation = () => {
     }
     const procMs = nowMs() - t0;
 
-    // 推論がコマの間隔に間に合わないと、間のコマを飛ばしてしまう（遅い端末ほど結果が変わる原因）。
-    // 処理時間に合わせて再生を遅くし、すべてのコマを解析する。速い端末では等速のまま。
+    // 解析が間隔に間に合わないと取りこぼしてしまう（遅い端末ほど結果が変わる原因）。
+    // 処理時間に合わせて再生を遅くする。速い端末では等速のまま。
     perf.procEma = perf.procEma ? 0.85 * perf.procEma + 0.15 * procMs : procMs;
     // 処理時間の見積もりだけでは描画・デコードの負荷が入らないので、実際に取りこぼしたら
     // その場で一段遅くし、取りこぼさない状態が続けば少しずつ戻す。
     perf.skipFactor = skipped
       ? Math.max(0.5, (perf.skipFactor ?? 1) * 0.85)
       : Math.min(1, (perf.skipFactor ?? 1) * 1.01);
-    const budgetMs = perf.frameSec * 1000 * 0.8;
+    const budgetMs = SAMPLE_SEC * 1000 * 0.8;
     const target = Math.max(MIN_RATE, Math.min(1, (budgetMs / perf.procEma) * perf.skipFactor));
     const rate = Math.round(target * 20) / 20;              // 0.05 刻み（細かく変えると再生がぎくしゃくする）
     if (Math.abs(rate - video.playbackRate) >= 0.05) video.playbackRate = rate;
 
-    // 画面の更新は間引く（毎コマ React を描き直すと、それ自体が重さの原因になる）
+    const duration = video.duration && isFinite(video.duration) ? video.duration : 0;
+    const endAt = duration - SKIP_SEC;
+
+    // 画面の更新は間引く（毎回 React を描き直すと、それ自体が重さの原因になる）
     const now = nowMs();
     if (now - perf.lastUi >= UI_UPDATE_MS) {
       perf.lastUi = now;
-      const duration = video.duration && isFinite(video.duration) ? video.duration : 1;
-      setProgress(Math.min(100, (mediaTime / duration) * 100));
+      const span = endAt - perf.startAt;
+      setProgress(span > 0 ? Math.max(0, Math.min(100, ((mediaTime - perf.startAt) / span) * 100)) : 100);
       const s = statsRef.current;
       setDebugData({ tilt: Math.round(s.tilt), compressions: s.compressions });
     }
+
+    // ① 最後の 3 秒は数えないので解析もしない。数える区間の終わりに来たら結果へ
+    if (duration > 0 && mediaTime >= endAt) finalizeAnalysis();
   };
 
   const processFrame = (landmarks, videoTime) => {
