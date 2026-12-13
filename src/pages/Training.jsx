@@ -661,7 +661,7 @@ const Training = () => {
               initial={{ opacity: 0, y: 10 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0, y: -10 }}
               onClick={stopTraining}
               className="btn-pop secondary"
-              style={{ width: '100%', fontSize: '1.2rem', padding: '16px', background: '#333' }}
+              style={{ width: '100%', fontSize: '1.2rem', padding: '16px', background: '#333', color: 'white' }}
             >
               <Square size={24} fill="white" /> 停止する
             </motion.button>
