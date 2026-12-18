@@ -2,7 +2,7 @@ import { useState, useRef, useEffect } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { Camera, ArrowLeft, AlertCircle, Loader2, Activity, User2, Clock, RotateCcw } from 'lucide-react';
 import { AnimatePresence, motion } from 'framer-motion';
-import { globalPoseLandmarker, poseEngine, poseDelegate, isAIReady, preloadAIModel, nextDetectTs, getLastDetectTs, nowMs, nextRunId, setPoseWorkerListener, postToPoseWorker } from '../lib/poseModel.js';
+import { globalPoseLandmarker, poseEngine, poseDelegate, isAIReady, preloadAIModel, nextDetectTs, getLastDetectTs, nowMs, nextRunId, setPoseWorkerListener, postToPoseWorker, restartPoseEngine } from '../lib/poseModel.js';
 
 // ── 解析の設定 ────────────────────────────────────────────────────────────────
 const UI_UPDATE_MS   = 250;   // 進捗・傾き・回数の画面更新は 1 秒に 4 回まで
@@ -22,7 +22,8 @@ const SAMPLE_SEC     = 1 / 15; // 解析の間隔（動画の時間で）。30fp
 const CAPTURE_MAX_PX = 480;   // 写し取るコマの長辺（AI の入力は 256 程度なので十分。メモリを抑える）
 const MAX_BACKLOG    = 90;    // 処理待ちのコマがこれを超えたら（約6秒分）、メモリを守るため一時停止して待つ
 const RESUME_BACKLOG = 30;    // 一時停止したとき、処理待ちがここまで減ったら再生を再開する
-const FINISH_STUCK_MS = 15000; // 再生を終えたあと、これだけ結果が返らなければ失敗として知らせる
+const FINISH_STUCK_MS = 15000; // これだけ AI の結果が返らなければ「AI が止まった」とみなして作り直す
+const ERROR_STREAK_MAX = 5;   // 推論がこの回数続けて失敗したら「AI が止まった」とみなして作り直す
 const FILL_MAX_FRAMES = 90;   // 再生中に取りこぼした所を、再生後に戻って解析し直す上限（約6秒分）
 const FILL_LEADIN     = 4;    // 解析し直す所の手前から何コマ前を助走として流すか（結果には使わない）
 
@@ -66,7 +67,7 @@ const VideoEvaluation = () => {
     procEma: 0, lastMediaTime: -1, lastSeenTime: -1, frameSec: 1 / 30, lastUi: 0, samples: 0, rateIdx: 0, skipTimes: [], calib: [], lastRateChangeAt: 0, lastFrameAt: 0, startAt: 0,
     // ワーカー方式
     cap: null, capCtx: null, pending: 0, throttled: false, captureDone: false, fillDone: false, finishTimer: null, lastResultAt: 0, overlayCleared: false,
-    capturedTimes: [], results: [], seg: 0, filled: 0,
+    capturedTimes: [], results: [], seg: 0, filled: 0, lastProgressAt: 0, errStreak: 0,
   });
   const perfRef = useRef(newPerf());
 
@@ -267,6 +268,12 @@ const VideoEvaluation = () => {
     // 最後の 3 秒は回数に数えないので、少し手前で終えても結果は変わらない。
     const finishIfDone = () => {
       if (!isAnalyzingRef.current || videoRef.current !== video || perfRef.current.captureDone) return;
+      // ワーカー方式: 再生中に AI の結果が長く返ってこない（ワーカーが止まった）
+      const pf = perfRef.current;
+      if (useWorker && pf.pending > 0 && nowMs() - pf.lastProgressAt > FINISH_STUCK_MS) {
+        engineFailed('再生中に結果が返らない');
+        return;
+      }
       const dur = video.duration;
       if (!isFinite(dur) || dur <= 0) return;
       const pos = Math.max(video.currentTime, perfRef.current.lastMediaTime);
@@ -396,6 +403,25 @@ const VideoEvaluation = () => {
     if (duration > 0 && mediaTime >= duration - SKIP_SEC) endCapture();
   };
 
+  // AI が止まった: 解析を中止して知らせ、AI を作り直す（作り直せたら「解析を開始」がまた押せる）
+  const engineFailed = (why) => {
+    if (!isAnalyzingRef.current) return;
+    console.warn('AI が止まったため作り直します:', why);
+    isAnalyzingRef.current = false;
+    stopLoop();
+    cancelWorkerRun();
+    videoRef.current?.pause();
+    setIsProcessing(false);
+    setFinishing(false);
+    setVideoError('AIの処理が止まったため、準備し直しています。準備ができたら「解析を開始」をもう一度押してください');
+    setIsModelLoaded(false);
+    setModelFailed(false);
+    restartPoseEngine().then((ok) => {
+      if (ok && isAIReady()) setIsModelLoaded(true);
+      else setModelFailed(true);
+    });
+  };
+
   // 今のコマを小さく写し取ってワーカーへ送る。seg は区切り（0 = 再生中、1〜 = 後から解析し直す所）、
   // keep = false は助走用のコマ（結果に使わない）
   const sendFrame = (video, runId, t, seg, keep) => {
@@ -404,6 +430,7 @@ const VideoEvaluation = () => {
     try {
       capCtx.drawImage(video, 0, 0, cap.width, cap.height);
       const bitmap = cap.transferToImageBitmap();
+      if (perf.pending === 0) perf.lastProgressAt = nowMs();   // 待ちが無い状態から送ったときを起点にする
       perf.pending += 1;
       postToPoseWorker({ type: 'frame', runId, seg, keep, t, bitmap }, [bitmap]);
       return true;
@@ -497,11 +524,7 @@ const VideoEvaluation = () => {
     const runId = runIdRef.current;
     perf.finishTimer = setTimeout(() => {
       if (!isAnalyzingRef.current || runIdRef.current !== runId) return;
-      isAnalyzingRef.current = false;
-      cancelWorkerRun();
-      setIsProcessing(false);
-      setFinishing(false);
-      setVideoError('解析が途中で止まりました。もう一度「解析を開始」を押してください');
+      engineFailed('仕上げ中に結果が返らない');
     }, FINISH_STUCK_MS);
   };
 
@@ -535,8 +558,11 @@ const VideoEvaluation = () => {
       const found = !!(results.landmarks && results.landmarks.length > 0);
       trackPose(mediaTime, found);
       if (found) processFrame(results.landmarks[0], mediaTime);
+      perf.errStreak = 0;
     } catch (e) {
       console.warn("MediaPipe inference error:", e);
+      perf.errStreak += 1;
+      if (perf.errStreak >= ERROR_STREAK_MAX) { engineFailed(String(e?.message || e)); return; }
     }
     const procMs = nowMs() - t0;
 
@@ -739,7 +765,14 @@ const VideoEvaluation = () => {
     const video = videoRef.current;
     perf.pending -= 1;
     perf.lastResultAt = nowMs();
-    if (msg.error) console.warn('MediaPipe inference error:', msg.error);
+    perf.lastProgressAt = perf.lastResultAt;
+    if (msg.error) {
+      console.warn('MediaPipe inference error:', msg.error);
+      perf.errStreak += 1;
+      if (perf.errStreak >= ERROR_STREAK_MAX) { engineFailed(msg.error); return; }
+    } else {
+      perf.errStreak = 0;
+    }
 
     if (msg.keep) perf.results.push({ t: msg.t, lms: msg.lms });   // 結果は最後に時刻順に並べて数え直す
     if (msg.seg === 0) {

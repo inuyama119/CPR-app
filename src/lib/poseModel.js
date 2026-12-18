@@ -140,3 +140,15 @@ export const preloadAIModel = () => {
   })();
   return aiLoadPromise;
 };
+
+// AI が止まった（ワーカーが応答しない・推論が続けて失敗する）ときに作り直す。
+// iPhone はアプリを裏に回すと GPU の描画環境を手放すことがあり、そのあと推論が失敗し続けることがある。
+export const restartPoseEngine = () => {
+  try { poseWorker?.terminate(); } catch { /* 止まっていても続行 */ }
+  poseWorker = null;
+  try { globalPoseLandmarker?.close(); } catch { /* 同上 */ }
+  globalPoseLandmarker = null;
+  poseEngine = null;
+  poseDelegate = null;
+  return preloadAIModel();
+};
