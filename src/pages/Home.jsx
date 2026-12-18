@@ -1,6 +1,7 @@
 import { Link } from 'react-router-dom';
 import { Activity, ClipboardCheck, Video } from 'lucide-react';
 import { motion } from 'framer-motion';
+import { IS_SYMPOSIUM, EDITION_LABEL } from '../edition.js';
 
 const Home = () => {
   return (
@@ -23,6 +24,14 @@ const Home = () => {
         </div>
         <h1 style={{ color: 'var(--primary)', fontSize: '2.5rem', marginBottom: '8px' }}>胸骨圧迫マスター</h1>
         <p className="en-text" style={{ color: 'var(--text-gray)', fontSize: '1.2rem', fontWeight: 600 }}>CPR EVALUATION</p>
+        {EDITION_LABEL && (
+          <span style={{
+            display: 'inline-block', marginTop: '12px', padding: '6px 18px', borderRadius: '999px',
+            background: 'var(--text-dark)', color: 'white', fontWeight: 900, fontSize: '0.95rem', letterSpacing: '0.08em',
+          }}>
+            {EDITION_LABEL}
+          </span>
+        )}
       </motion.div>
 
       <motion.div 
@@ -62,23 +71,26 @@ const Home = () => {
             撮影したビデオをAIが解析
           </p>
 
-          <a 
-            href="https://otetsuzuki.jp/inuyama-city/application-services/50388bb0-dd56-492a-bfca-221b7ed926e5" 
-            target="_blank" 
-            rel="noopener noreferrer"
-            className="btn-pop"
-            style={{ 
-              width: '100%', 
-              textDecoration: 'none', 
-              background: 'white', 
-              color: 'var(--text-dark)',
-              border: '4px solid var(--text-dark)',
-              marginTop: '12px'
-            }}
-          >
-            <ClipboardCheck size={24} />
-            アンケートに協力する
-          </a>
+          {/* アンケートは市民向けの通常版だけ（シンポジウム版では出さない） */}
+          {!IS_SYMPOSIUM && (
+            <a 
+              href="https://otetsuzuki.jp/inuyama-city/application-services/50388bb0-dd56-492a-bfca-221b7ed926e5" 
+              target="_blank" 
+              rel="noopener noreferrer"
+              className="btn-pop"
+              style={{ 
+                width: '100%', 
+                textDecoration: 'none', 
+                background: 'white', 
+                color: 'var(--text-dark)',
+                border: '4px solid var(--text-dark)',
+                marginTop: '12px'
+              }}
+            >
+              <ClipboardCheck size={24} />
+              アンケートに協力する
+            </a>
+          )}
         </div>
       </motion.div>
 

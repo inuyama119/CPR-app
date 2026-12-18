@@ -5,7 +5,8 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "build": "vite build",
+    "dev:symposium": "vite --mode symposium --port 5174",
+    "build": "vite build && vite build --mode symposium",
     "lint": "eslint .",
     "preview": "vite preview"
   },
