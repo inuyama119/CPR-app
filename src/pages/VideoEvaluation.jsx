@@ -2,7 +2,7 @@ import { useState, useRef, useEffect } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { Camera, ArrowLeft, AlertCircle, Loader2, Activity, User2, Clock, RotateCcw } from 'lucide-react';
 import { AnimatePresence, motion } from 'framer-motion';
-import { globalPoseLandmarker, preloadAIModel, nextDetectTs, getLastDetectTs, nowMs } from '../lib/poseModel.js';
+import { globalPoseLandmarker, poseEngine, poseDelegate, isAIReady, preloadAIModel, nextDetectTs, getLastDetectTs, nowMs, nextRunId, setPoseWorkerListener, postToPoseWorker } from '../lib/poseModel.js';
 
 // ── 解析の設定 ────────────────────────────────────────────────────────────────
 const UI_UPDATE_MS   = 250;   // 進捗・傾き・回数の画面更新は 1 秒に 4 回まで
@@ -16,6 +16,23 @@ const MIN_COMPRESSIONS = 5;   // これ未満しか圧迫を検出できなけ�
 const SAMPLE_SEC     = 1 / 15; // 解析の間隔（動画の時間で）。30fps 動画なら 1コマおき
                                // 6本の測定用動画で、全コマ解析とほぼ同じ回数・テンポになることを確認済み
 
+// ── ワーカー方式（poseEngine === 'worker'）の設定 ───────────────────────────────
+// 動画は通常の速さで流し、SAMPLE_SEC ごとにコマを小さく写し取ってワーカーへ送る。
+// 推論はワーカーが順番に処理するので、推論が遅くても映像は止まらず遅くもならない。
+const CAPTURE_MAX_PX = 480;   // 写し取るコマの長辺（AI の入力は 256 程度なので十分。メモリを抑える）
+const MAX_BACKLOG    = 90;    // 処理待ちのコマがこれを超えたら（約6秒分）、メモリを守るため一時停止して待つ
+const RESUME_BACKLOG = 30;    // 一時停止したとき、処理待ちがここまで減ったら再生を再開する
+const FINISH_STUCK_MS = 15000; // 再生を終えたあと、これだけ結果が返らなければ失敗として知らせる
+const FILL_MAX_FRAMES = 90;   // 再生中に取りこぼした所を、再生後に戻って解析し直す上限（約6秒分）
+const FILL_LEADIN     = 4;    // 解析し直す所の手前から何コマ前を助走として流すか（結果には使わない）
+
+// ── 「この結果は参考値です」と添える基準 ─────────────────────────────────────────
+// 数える区間（最初と最後の3秒を除く）について判定する。数値は測定用の動画7本で確認して決めた。
+const Q_MAX_GAP_SEC   = 0.5;  // ① 一度に 0.5 秒（120回/分の圧迫1回分）以上、解析が抜けた
+const Q_MISSING_RATIO = 0.1;  // ① または、数える区間の 1 割以上を解析できなかった
+const Q_POSE_RATIO    = 0.8;  // ② 体の位置を見つけられたコマが 8 割未満
+const Q_COUNT_RATIO   = 0.8;  // ③ 数えた回数が、テンポと時間から見込まれる回数の 8 割未満
+
 const VideoEvaluation = () => {
   const navigate = useNavigate();
   const videoRef = useRef(null);
@@ -27,27 +44,36 @@ const VideoEvaluation = () => {
 
   const [videoSrc, setVideoSrc] = useState(null);
   const [isProcessing, setIsProcessing] = useState(false);
-  const [isModelLoaded, setIsModelLoaded] = useState(!!globalPoseLandmarker);
+  const [isModelLoaded, setIsModelLoaded] = useState(isAIReady());
   const [modelFailed, setModelFailed] = useState(false);
   const [videoError, setVideoError] = useState(null);   // 動画を読み込めない・再生できないときの案内
   const [progress, setProgress] = useState(0);
   const [debugData, setDebugData] = useState({ tilt: 0, compressions: 0 });
   const [showInstructions, setShowInstructions] = useState(true);
+  const [finishing, setFinishing] = useState(false);   // 再生は終わり、残りのコマを解析中（ワーカー方式）
 
   const newStats = () => ({
     tiltValues: [], bpmValues: [], lastY: -1, prevDiff: null, prevTime: null,
     isMovingDown: false, lastCompTime: null, compressions: 0, tilt: 0,
+    // 結果の確かさを測るための記録（数える区間だけ）
+    q: { samples: 0, detected: 0, prevT: null, firstT: null, maxGap: 0, maxGapAt: null, missing: 0 },
   });
   const statsRef = useRef(newStats());
   const isAnalyzingRef = useRef(false);
   const fileInfoRef = useRef('');   // 選んだ動画の形式・サイズ（エラー表示用）
   // 再生速度の自動調整に使う値
-  const perfRef = useRef({ procEma: 0, lastMediaTime: -1, lastSeenTime: -1, frameSec: 1 / 30, lastUi: 0, samples: 0, rateIdx: 0, skipTimes: [], calib: [], lastRateChangeAt: 0, lastFrameAt: 0, startAt: 0 });
+  const newPerf = () => ({
+    procEma: 0, lastMediaTime: -1, lastSeenTime: -1, frameSec: 1 / 30, lastUi: 0, samples: 0, rateIdx: 0, skipTimes: [], calib: [], lastRateChangeAt: 0, lastFrameAt: 0, startAt: 0,
+    // ワーカー方式
+    cap: null, capCtx: null, pending: 0, throttled: false, captureDone: false, fillDone: false, finishTimer: null, lastResultAt: 0, overlayCleared: false,
+    capturedTimes: [], results: [], seg: 0, filled: 0,
+  });
+  const perfRef = useRef(newPerf());
 
   const loadModel = async () => {
     setModelFailed(false);
     const ok = await preloadAIModel();
-    if (ok && globalPoseLandmarker) setIsModelLoaded(true);
+    if (ok && isAIReady()) setIsModelLoaded(true);
     else setModelFailed(true);
   };
 
@@ -59,19 +85,26 @@ const VideoEvaluation = () => {
     loopRef.current = { kind: null, id: null };
     clearInterval(endTimerRef.current);
     endTimerRef.current = null;
+    clearTimeout(perfRef.current.finishTimer);
+    perfRef.current.finishTimer = null;
     if (v) v.onpause = null;
+  };
+
+  // ワーカー方式: 今の回の処理待ちのコマを捨ててもらう（中止・選び直し・画面を離れたとき）
+  const cancelWorkerRun = () => {
+    if (poseEngine === 'worker') postToPoseWorker({ type: 'cancel', runId: runIdRef.current });
   };
 
   useEffect(() => {
     let alive = true;
-    if (!globalPoseLandmarker) {
+    if (!isAIReady()) {
       preloadAIModel().then((ok) => {
         if (!alive) return;
-        if (ok && globalPoseLandmarker) setIsModelLoaded(true);
+        if (ok && isAIReady()) setIsModelLoaded(true);
         else setModelFailed(true);
       });
     }
-    return () => { alive = false; isAnalyzingRef.current = false; stopLoop(); };
+    return () => { alive = false; isAnalyzingRef.current = false; stopLoop(); cancelWorkerRun(); };
   }, []);
 
   // videoSrc（動画ファイルの Blob URL）のメモリ解放
@@ -95,7 +128,10 @@ const VideoEvaluation = () => {
   useEffect(() => {
     const onVisible = () => {
       const v = videoRef.current;
-      if (document.visibilityState === 'visible' && isAnalyzingRef.current && v && v.paused && !v.ended) {
+      const perf = perfRef.current;
+      // 再生を終えて仕上げ中のときや、処理待ちが多くて待っているときは再開しない
+      if (document.visibilityState === 'visible' && isAnalyzingRef.current && v && v.paused && !v.ended
+        && !perf.captureDone && !perf.throttled) {
         v.play().catch(() => {});
       }
     };
@@ -111,7 +147,9 @@ const VideoEvaluation = () => {
       // 解析中に別動画を選択した場合: ループを止めて isProcessing もリセット
       isAnalyzingRef.current = false;
       stopLoop();
+      cancelWorkerRun();
       setIsProcessing(false);
+      setFinishing(false);
       setVideoError(null);
       // 読み込めなかったときに原因を絞れるよう、形式とサイズを覚えておく
       fileInfoRef.current = `${file.type || '形式不明'}・${(file.size / 1048576).toFixed(1)}MB`;
@@ -133,12 +171,15 @@ const VideoEvaluation = () => {
   };
 
   const startAnalysis = async () => {
-    if (!videoRef.current || !globalPoseLandmarker) return;
+    if (!videoRef.current || !isAIReady()) return;
+    const useWorker = poseEngine === 'worker';
     setIsProcessing(true);
+    setFinishing(false);
     isAnalyzingRef.current = true;
-    const runId = ++runIdRef.current;
+    const runId = nextRunId();
+    runIdRef.current = runId;
     statsRef.current = newStats();
-    perfRef.current = { procEma: 0, lastMediaTime: -1, lastSeenTime: -1, frameSec: 1 / 30, lastUi: 0, samples: 0, rateIdx: 0, skipTimes: [], calib: [], lastRateChangeAt: 0, lastFrameAt: 0, startAt: 0 };
+    perfRef.current = newPerf();
     const video = videoRef.current;
     video.playbackRate = 1;
     setVideoError(null);
@@ -195,10 +236,24 @@ const VideoEvaluation = () => {
     });
     if (!isAnalyzingRef.current) return;
 
-    // この動画でも 1 回ウォームアップ推論しておく（GPU パイプラインを完全に温める）
-    try {
-      globalPoseLandmarker.detectForVideo(video, nextDetectTs(nowMs()));
-    } catch { /* ウォームアップの失敗は解析に影響しない */ }
+    if (useWorker) {
+      // コマを写し取る小さなキャンバス（縦横比は動画のまま）
+      const scale = Math.min(1, CAPTURE_MAX_PX / Math.max(video.videoWidth || 1, video.videoHeight || 1));
+      const cap = new OffscreenCanvas(Math.max(1, Math.round(video.videoWidth * scale)), Math.max(1, Math.round(video.videoHeight * scale)));
+      perfRef.current.cap = cap;
+      perfRef.current.capCtx = cap.getContext('2d');
+      // 写し取りの初回は準備（描画の下ごしらえ）で時間がかかり、その間も動画は進んでしまう。
+      // 再生を始める前に止まっている今のコマで1回済ませておく（このコマは捨てる）
+      try {
+        perfRef.current.capCtx.drawImage(video, 0, 0, cap.width, cap.height);
+        cap.transferToImageBitmap().close();
+      } catch { /* 準備の失敗は解析に影響しない */ }
+    } else {
+      // この動画でも 1 回ウォームアップ推論しておく（GPU パイプラインを完全に温める）
+      try {
+        globalPoseLandmarker.detectForVideo(video, nextDetectTs(nowMs()));
+      } catch { /* ウォームアップの失敗は解析に影響しない */ }
+    }
 
     // 推論に渡すタイムスタンプ = 解析開始時刻 + 動画内の時刻。
     // 動画の時間軸で渡すので、再生を遅くしても動きの速さの解釈がずれない。
@@ -211,7 +266,7 @@ const VideoEvaluation = () => {
     // 途中での一時停止（画面ロックなど）は終わりとみなさず、画面に戻ったときに再開する。
     // 最後の 3 秒は回数に数えないので、少し手前で終えても結果は変わらない。
     const finishIfDone = () => {
-      if (!isAnalyzingRef.current || videoRef.current !== video) return;
+      if (!isAnalyzingRef.current || videoRef.current !== video || perfRef.current.captureDone) return;
       const dur = video.duration;
       if (!isFinite(dur) || dur <= 0) return;
       const pos = Math.max(video.currentTime, perfRef.current.lastMediaTime);
@@ -219,7 +274,7 @@ const VideoEvaluation = () => {
       if (video.ended
         || (video.paused && pos >= dur - 0.5)
         || (stalled && pos >= dur - 1.0 && document.visibilityState === 'visible')) {
-        finalizeAnalysis();
+        if (useWorker) endCapture(); else finalizeAnalysis();
       }
     };
     video.onended = finishIfDone;
@@ -244,16 +299,16 @@ const VideoEvaluation = () => {
     if (typeof video.requestVideoFrameCallback === 'function') {
       const onFrame = (_now, meta) => {
         if (!isAnalyzingRef.current) return;
-        analyzeFrame(meta.mediaTime, tsBase);
-        if (!isAnalyzingRef.current) return;   // 今のコマで解析が終わった
+        if (useWorker) captureFrame(meta.mediaTime, runId); else analyzeFrame(meta.mediaTime, tsBase);
+        if (!isAnalyzingRef.current || perfRef.current.captureDone) return;   // 今のコマで解析（写し取り）が終わった
         loopRef.current = { kind: 'vfc', id: video.requestVideoFrameCallback(onFrame) };
       };
       loopRef.current = { kind: 'vfc', id: video.requestVideoFrameCallback(onFrame) };
     } else {
       const onTick = () => {
         if (!isAnalyzingRef.current) return;
-        analyzeFrame(video.currentTime, tsBase);
-        if (!isAnalyzingRef.current) return;
+        if (useWorker) captureFrame(video.currentTime, runId); else analyzeFrame(video.currentTime, tsBase);
+        if (!isAnalyzingRef.current || perfRef.current.captureDone) return;
         loopRef.current = { kind: 'raf', id: requestAnimationFrame(onTick) };
       };
       loopRef.current = { kind: 'raf', id: requestAnimationFrame(onTick) };
@@ -266,14 +321,188 @@ const VideoEvaluation = () => {
       if (!isAnalyzingRef.current || videoRef.current !== watchedVideo || runIdRef.current !== runId) return;
       if (perfRef.current.lastMediaTime >= 0) return;   // 解析は進んでいる
       // 止める前の状態を記録する（止めた後だと必ず「停止」と出てしまう）
-      const st = `状態: 読込${watchedVideo.readyState}・再生${watchedVideo.paused ? '停止' : '中'}・位置${watchedVideo.currentTime.toFixed(1)}秒・幅${watchedVideo.videoWidth}・${typeof watchedVideo.requestVideoFrameCallback === 'function' ? 'VFC' : 'RAF'}`;
+      const st = `状態: 読込${watchedVideo.readyState}・再生${watchedVideo.paused ? '停止' : '中'}・位置${watchedVideo.currentTime.toFixed(1)}秒・幅${watchedVideo.videoWidth}・${typeof watchedVideo.requestVideoFrameCallback === 'function' ? 'VFC' : 'RAF'}・${useWorker ? 'W' : 'M'}`;
       isAnalyzingRef.current = false;
       stopLoop();
+      cancelWorkerRun();
       watchedVideo.onended = null;
       watchedVideo.pause();
       setIsProcessing(false);
       setVideoError(`解析が始まりませんでした。もう一度「解析を開始」を押してください（${st}）`);
     }, 5000);
+  };
+
+  // ── 結果の確かさの記録（両方式共通）──────────────────────────────────────────
+  const inCountWindow = (t) => {
+    const dur = videoRef.current?.duration;
+    return isFinite(dur) && t >= SKIP_SEC && t <= dur - SKIP_SEC;
+  };
+  // 解析するコマを取った（数える区間だけ記録）。抜けた時間を足し込む
+  const trackSample = (t) => {
+    if (!inCountWindow(t)) return;
+    const q = statsRef.current.q;
+    const gap = t - (q.prevT ?? SKIP_SEC);   // 区間の始まりから最初のコマまでの抜けも数える
+    if (gap > SAMPLE_SEC * 1.5) q.missing += gap - SAMPLE_SEC;
+    if (gap > q.maxGap) { q.maxGap = gap; q.maxGapAt = t; }
+    if (q.firstT === null) q.firstT = t;
+    q.prevT = t;
+    q.samples += 1;
+  };
+  // そのコマで体の位置を見つけられたか
+  const trackPose = (t, found) => {
+    if (found && inCountWindow(t)) statsRef.current.q.detected += 1;
+  };
+
+  // 進捗・傾き・回数の画面表示（間引いて更新する）
+  const updateUi = (mediaTime, force = false) => {
+    const perf = perfRef.current;
+    const video = videoRef.current;
+    const now = nowMs();
+    if (!force && now - perf.lastUi < UI_UPDATE_MS) return;
+    perf.lastUi = now;
+    const duration = video && isFinite(video.duration) ? video.duration : 0;
+    const span = duration - SKIP_SEC - perf.startAt;
+    setProgress(span > 0 ? Math.max(0, Math.min(100, ((mediaTime - perf.startAt) / span) * 100)) : 100);
+    const s = statsRef.current;
+    setDebugData({ tilt: Math.round(s.tilt), compressions: s.compressions });
+  };
+
+  // ── ワーカー方式: 1コマ写し取ってワーカーへ送る ─────────────────────────────────
+  // ここでは推論しない（重い処理をしない）ので、動画は通常の速さのまま止まらずに流れる。
+  const captureFrame = (mediaTime, runId) => {
+    const video = videoRef.current;
+    const perf = perfRef.current;
+    if (!video || perf.captureDone || !perf.capCtx || video.readyState < 2 || video.videoWidth === 0) return;
+    if (mediaTime <= perf.lastSeenTime) return;            // 同じコマ
+    const seenGap = perf.lastSeenTime >= 0 ? mediaTime - perf.lastSeenTime : 0;
+    if (seenGap > 1 / 240) perf.frameSec = Math.min(perf.frameSec, seenGap);
+    perf.lastSeenTime = mediaTime;
+    perf.lastFrameAt = nowMs();
+
+    const sinceLast = perf.lastMediaTime >= 0 ? mediaTime - perf.lastMediaTime : Infinity;
+    if (sinceLast < SAMPLE_SEC - perf.frameSec * 0.5) return;
+    perf.lastMediaTime = mediaTime;
+    trackSample(mediaTime);
+
+    if (sendFrame(video, runId, mediaTime, 0, true)) perf.capturedTimes.push(mediaTime);
+
+    // 処理待ちがたまりすぎたら（とても遅い端末）、メモリを守るため再生を止めて待つ
+    if (perf.pending > MAX_BACKLOG && !video.paused) {
+      perf.throttled = true;
+      video.pause();
+    }
+
+    const duration = isFinite(video.duration) ? video.duration : 0;
+    if (duration > 0 && mediaTime >= duration - SKIP_SEC) endCapture();
+  };
+
+  // 今のコマを小さく写し取ってワーカーへ送る。seg は区切り（0 = 再生中、1〜 = 後から解析し直す所）、
+  // keep = false は助走用のコマ（結果に使わない）
+  const sendFrame = (video, runId, t, seg, keep) => {
+    const perf = perfRef.current;
+    const { cap, capCtx } = perf;
+    try {
+      capCtx.drawImage(video, 0, 0, cap.width, cap.height);
+      const bitmap = cap.transferToImageBitmap();
+      perf.pending += 1;
+      postToPoseWorker({ type: 'frame', runId, seg, keep, t, bitmap }, [bitmap]);
+      return true;
+    } catch (e) {
+      console.warn('コマの写し取りに失敗', e);
+      return false;
+    }
+  };
+
+  // 再生中に端末が一瞬止まって写し取れなかった所を探す（数える区間とその少し手前）
+  const findGaps = (endAt) => {
+    const perf = perfRef.current;
+    const from = Math.max(perf.startAt, SKIP_SEC - 0.5);
+    const ranges = [];
+    let prev = null;
+    for (const t of [...perf.capturedTimes, endAt]) {
+      if (t < from) { prev = t; continue; }
+      const a = prev ?? from;
+      if (t - a > SAMPLE_SEC * 1.5) ranges.push([a, t]);
+      prev = t;
+    }
+    return ranges;
+  };
+
+  // 動画の指定の時刻に移動して、そのコマが表示されるのを待つ
+  const seekTo = (video, t) => new Promise((resolve) => {
+    let done = false;
+    const finish = () => { if (!done) { done = true; clearTimeout(timer); resolve(); } };
+    const timer = setTimeout(finish, 2000);
+    video.addEventListener('seeked', () => {
+      if (typeof video.requestVideoFrameCallback === 'function') {
+        video.requestVideoFrameCallback(() => finish());
+        setTimeout(finish, 300);   // 止まった動画ではコマの通知が来ない端末もある
+      } else {
+        finish();
+      }
+    }, { once: true });
+    video.currentTime = t;
+  });
+
+  // 取りこぼした所に戻って解析し直す（映像はすでに最後まで流し終えているので、見た目には影響しない）
+  const fillGaps = async (video, runId, endAt) => {
+    const perf = perfRef.current;
+    let budget = FILL_MAX_FRAMES;
+    for (const [a, b] of findGaps(endAt)) {
+      if (budget <= 0) break;
+      perf.seg += 1;
+      const seg = perf.seg;
+      // 助走: 抜けの手前の数コマを流して、AI の追跡と平滑化を落ち着かせる（結果には使わない）
+      const times = [];
+      for (let k = FILL_LEADIN; k >= 1; k--) {
+        const x = a - k * SAMPLE_SEC;
+        if (x >= perf.startAt) times.push([x, false]);
+      }
+      for (let x = a + SAMPLE_SEC; x < b - SAMPLE_SEC * 0.5 && budget > 0; x += SAMPLE_SEC, budget--) times.push([x, true]);
+      for (const [x, keep] of times) {
+        if (!isAnalyzingRef.current || runIdRef.current !== runId) return;
+        await seekTo(video, x);
+        if (!isAnalyzingRef.current || runIdRef.current !== runId) return;
+        if (sendFrame(video, runId, x, seg, keep) && keep) perf.filled += 1;
+        armFinishTimer();
+      }
+    }
+  };
+
+  // 数える区間の終わりまで流し終えた。抜けた所を解析し直し、残りのコマの結果がそろったら結果へ
+  const endCapture = async () => {
+    const perf = perfRef.current;
+    if (perf.captureDone || !isAnalyzingRef.current) return;
+    perf.captureDone = true;
+    stopLoop();
+    const video = videoRef.current;
+    if (!video) return;
+    video.onended = null;
+    video.pause();
+    const runId = runIdRef.current;
+    setFinishing(true);
+    armFinishTimer();
+    const endAt = (isFinite(video.duration) ? video.duration : 0) - SKIP_SEC;
+    await fillGaps(video, runId, endAt);
+    if (!isAnalyzingRef.current || runIdRef.current !== runId) return;
+    perf.fillDone = true;
+    if (perf.pending <= 0) finalizeAnalysis();
+    else armFinishTimer();
+  };
+
+  // 仕上げ中に結果が返ってこなくなったら（ワーカーが止まった等）知らせる
+  const armFinishTimer = () => {
+    const perf = perfRef.current;
+    clearTimeout(perf.finishTimer);
+    const runId = runIdRef.current;
+    perf.finishTimer = setTimeout(() => {
+      if (!isAnalyzingRef.current || runIdRef.current !== runId) return;
+      isAnalyzingRef.current = false;
+      cancelWorkerRun();
+      setIsProcessing(false);
+      setFinishing(false);
+      setVideoError('解析が途中で止まりました。もう一度「解析を開始」を押してください');
+    }, FINISH_STUCK_MS);
   };
 
   // ── 1コマ解析 ───────────────────────────────────────────────────────────────
@@ -298,13 +527,14 @@ const VideoEvaluation = () => {
     // 予定より 3/4 コマ以上遅れた＝解析が追いつかず取りこぼした
     const skipped = isFinite(sinceLast) && sinceLast > SAMPLE_SEC + perf.frameSec * 0.75;
     perf.lastMediaTime = mediaTime;
+    trackSample(mediaTime);
 
     const t0 = nowMs();
     try {
       const results = lm.detectForVideo(video, nextDetectTs(tsBase + mediaTime * 1000));
-      if (results.landmarks && results.landmarks.length > 0) {
-        processFrame(results.landmarks[0], mediaTime);
-      }
+      const found = !!(results.landmarks && results.landmarks.length > 0);
+      trackPose(mediaTime, found);
+      if (found) processFrame(results.landmarks[0], mediaTime);
     } catch (e) {
       console.warn("MediaPipe inference error:", e);
     }
@@ -343,24 +573,18 @@ const VideoEvaluation = () => {
     const endAt = duration - SKIP_SEC;
 
     // 画面の更新は間引く（毎回 React を描き直すと、それ自体が重さの原因になる）
-    const now = nowMs();
-    if (now - perf.lastUi >= UI_UPDATE_MS) {
-      perf.lastUi = now;
-      const span = endAt - perf.startAt;
-      setProgress(span > 0 ? Math.max(0, Math.min(100, ((mediaTime - perf.startAt) / span) * 100)) : 100);
-      const s = statsRef.current;
-      setDebugData({ tilt: Math.round(s.tilt), compressions: s.compressions });
-    }
+    updateUi(mediaTime);
 
     // ① 最後の 3 秒は数えないので解析もしない。数える区間の終わりに来たら結果へ
     if (duration > 0 && mediaTime >= endAt) finalizeAnalysis();
   };
 
-  const processFrame = (landmarks, videoTime) => {
+  const processFrame = (landmarks, videoTime, draw = true) => {
     const stats = statsRef.current;
     const canvas = canvasRef.current;
     const video = videoRef.current;
     if (!canvas || !video) return;
+    const perf = perfRef.current;
 
     // 骨格を描くキャンバスは表示に足りる大きさに抑える（動画と同じ解像度にしない）。
     // 座標は 0〜1 の割合なので、縮めても位置はずれない。
@@ -371,14 +595,19 @@ const VideoEvaluation = () => {
       canvas.width = cw; canvas.height = ch;
     }
     const ctx = canvas.getContext('2d');
-    ctx.clearRect(0, 0, cw, ch);
-
-    ctx.lineWidth = Math.max(2, 8 * scale); ctx.strokeStyle = "#3EE0C2"; ctx.lineCap = "round";
-    [[11,13], [13,15], [12,14], [14,16], [11,12]].forEach(([i, j]) => {
-      if (landmarks[i].visibility > 0.3 && landmarks[j].visibility > 0.3) {
-        ctx.beginPath(); ctx.moveTo(landmarks[i].x * cw, landmarks[i].y * ch); ctx.lineTo(landmarks[j].x * cw, landmarks[j].y * ch); ctx.stroke();
-      }
-    });
+    if (draw) {
+      ctx.clearRect(0, 0, cw, ch);
+      ctx.lineWidth = Math.max(2, 8 * scale); ctx.strokeStyle = "#3EE0C2"; ctx.lineCap = "round";
+      [[11,13], [13,15], [12,14], [14,16], [11,12]].forEach(([i, j]) => {
+        if (landmarks[i].visibility > 0.3 && landmarks[j].visibility > 0.3) {
+          ctx.beginPath(); ctx.moveTo(landmarks[i].x * cw, landmarks[i].y * ch); ctx.lineTo(landmarks[j].x * cw, landmarks[j].y * ch); ctx.stroke();
+        }
+      });
+      perf.overlayCleared = false;
+    } else if (!perf.overlayCleared) {
+      ctx.clearRect(0, 0, cw, ch);   // ずれた線を残さない
+      perf.overlayCleared = true;
+    }
 
     const wrist = landmarks[15].visibility > landmarks[16].visibility ? landmarks[15] : landmarks[16];
     const shoulder = landmarks[15].visibility > landmarks[16].visibility ? landmarks[11] : landmarks[12];
@@ -431,6 +660,32 @@ const VideoEvaluation = () => {
     return s.length % 2 !== 0 ? s[mid] : (s[mid - 1] + s[mid]) / 2;
   };
 
+  // 結果の確かさを調べ、気になる点があれば理由を返す（結果画面で「参考値です」と添える）
+  //   gap   … 解析が抜けた（端末が混み合った等）
+  //   pose  … 体の位置を見つけられないコマが多い（体が画面から外れた・暗い・遠い）
+  //   count … 回数がテンポと時間から見込まれる回数より少ない（圧迫の見落とし・途中で止めた）
+  const assessQuality = (s, medianBpm, video) => {
+    const dur = video && isFinite(video.duration) ? video.duration : 0;
+    const winSec = dur - SKIP_SEC * 2;
+    const q = s.q;
+    const detail = { winSec: +winSec.toFixed(2), samples: q.samples, detected: q.detected, firstT: q.firstT, lastT: q.prevT, maxGapAt: q.maxGapAt, filled: perfRef.current.filled };
+    if (winSec <= 0) return { warnings: [], detail };
+    // 区間の終わりまでの抜け
+    let missing = q.missing;
+    let maxGap = q.maxGap;
+    const tail = (dur - SKIP_SEC) - (q.prevT ?? SKIP_SEC);
+    if (tail > SAMPLE_SEC * 1.5) { missing += tail - SAMPLE_SEC; maxGap = Math.max(maxGap, tail); }
+    const poseRatio = q.samples > 0 ? q.detected / q.samples : 0;
+    const expected = medianBpm > 0 ? winSec * medianBpm / 60 : 0;
+    Object.assign(detail, { maxGap: +maxGap.toFixed(2), missingRatio: +(missing / winSec).toFixed(3), poseRatio: +poseRatio.toFixed(3), expected: +expected.toFixed(1) });
+
+    const warnings = [];
+    if (maxGap > Q_MAX_GAP_SEC || missing / winSec > Q_MISSING_RATIO) warnings.push('gap');
+    if (poseRatio < Q_POSE_RATIO) warnings.push('pose');
+    if (expected > 0 && s.compressions < expected * Q_COUNT_RATIO) warnings.push('count');
+    return { warnings, detail };
+  };
+
   const finalizeAnalysis = () => {
     isAnalyzingRef.current = false;
     stopLoop();
@@ -438,6 +693,17 @@ const VideoEvaluation = () => {
     if (video) { video.onended = null; video.playbackRate = 1; }
     setProgress(100);
     setIsProcessing(false);
+    setFinishing(false);
+    const perf = perfRef.current;
+    if (poseEngine === 'worker') {
+      // ワーカー方式: 再生中の結果と、後から解析し直した所の結果を時刻順に並べて、最初から数え直す
+      statsRef.current = newStats();
+      for (const r of [...perf.results].sort((x, y) => x.t - y.t)) {
+        trackSample(r.t);
+        trackPose(r.t, !!r.lms);
+        if (r.lms) processFrame(r.lms, r.t, false);
+      }
+    }
     const s = statsRef.current;
     // 判定は画面に出す数字（四捨五入後）で行う。丸める前で判定すると
     // 「100回/分」と表示しているのに 99.6 で NG になる、といった食い違いが起きる。
@@ -461,8 +727,46 @@ const VideoEvaluation = () => {
       isBpmOk: medianBpm >= 100 && medianBpm <= 120,
       isTiltOk: medianTilt <= 20
     };
-    navigate('/result', { state: { mode: 'video_eval', scoreData, bpm: medianBpm, isFinished: true } });
+    const quality = assessQuality(s, medianBpm, video);
+    if (typeof window !== 'undefined') window.__veLast = { scoreData, quality, engine: poseEngine };   // 確認用
+    navigate('/result', { state: { mode: 'video_eval', scoreData, quality, bpm: medianBpm, isFinished: true } });
   };
+
+  // ワーカーから1コマ分の結果が届いた
+  const onWorkerResult = (msg) => {
+    if (!isAnalyzingRef.current || msg.runId !== runIdRef.current) return;   // 古い回の結果
+    const perf = perfRef.current;
+    const video = videoRef.current;
+    perf.pending -= 1;
+    perf.lastResultAt = nowMs();
+    if (msg.error) console.warn('MediaPipe inference error:', msg.error);
+
+    if (msg.keep) perf.results.push({ t: msg.t, lms: msg.lms });   // 結果は最後に時刻順に並べて数え直す
+    if (msg.seg === 0) {
+      // 再生中の表示（傾き・回数・骨格の線）。骨格の線は、解析が映像に追いついているときだけ重ねる
+      trackPose(msg.t, !!msg.lms);
+      if (msg.lms) {
+        const inSync = !!video && !perf.captureDone && Math.abs(video.currentTime - msg.t) < 0.25;
+        processFrame(msg.lms, msg.t, inSync);
+      }
+      updateUi(msg.t, perf.captureDone);
+    }
+
+    if (perf.throttled && perf.pending <= RESUME_BACKLOG && video) {
+      perf.throttled = false;
+      video.play().catch(() => {});
+    }
+    if (perf.captureDone && perf.fillDone) {
+      if (perf.pending <= 0) finalizeAnalysis();
+      else armFinishTimer();
+    }
+  };
+  const onWorkerResultRef = useRef(null);
+  useEffect(() => { onWorkerResultRef.current = onWorkerResult; });
+  useEffect(() => {
+    setPoseWorkerListener((msg) => onWorkerResultRef.current?.(msg));
+    return () => setPoseWorkerListener(null);
+  }, []);
 
   return (
     <div style={{ minHeight: '100vh', background: 'var(--surface)', display: 'flex', flexDirection: 'column' }}>
@@ -625,7 +929,7 @@ const VideoEvaluation = () => {
                     {/* 幅ではなく transform で伸ばす。推論でメインスレッドが詰まっていても滑らかに動く */}
                     <div style={{ width: '100%', height: '100%', background: 'var(--secondary)', transformOrigin: 'left center', transform: `scaleX(${progress / 100})`, transition: 'transform 0.25s linear' }} />
                   </div>
-                  <div style={{ color: 'white', fontSize: '0.75rem', fontWeight: 900, textAlign: 'center' }}>解析中: {Math.round(progress)}%</div>
+                  <div style={{ color: 'white', fontSize: '0.75rem', fontWeight: 900, textAlign: 'center' }}>{finishing ? '仕上げ中' : '解析中'}: {Math.round(progress)}%</div>
                 </div>
               )}
             </>
@@ -655,6 +959,12 @@ const VideoEvaluation = () => {
         <div style={{ width: '100%', maxWidth: '800px', marginTop: '20px', background: 'white', padding: '16px', borderRadius: '16px', border: '2px solid #EEE', display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '12px' }}>
           <div style={{ fontSize: '0.8rem', fontWeight: 900 }}>現在の傾き: {debugData.tilt}°</div>
           <div style={{ fontSize: '0.8rem', fontWeight: 900 }}>圧迫回数: {debugData.compressions}回</div>
+          {/* 解析の方式（実機での確認用）。W = 通常の速さで解析 / M = 予備の方式（端末が遅いと再生を遅くする） */}
+          {isModelLoaded && (
+            <div style={{ gridColumn: '1 / -1', fontSize: '0.65rem', color: '#BBB', fontWeight: 700, textAlign: 'right' }}>
+              AI: {poseEngine === 'worker' ? 'W' : 'M'}・{poseDelegate || '-'}
+            </div>
+          )}
         </div>
 
       </main>

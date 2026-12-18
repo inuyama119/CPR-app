@@ -1,13 +1,13 @@
 import { useEffect } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
-import { RotateCcw, Home, AlertTriangle, Activity, Zap, MessageCircle } from 'lucide-react';
+import { RotateCcw, Home, AlertTriangle, Activity, Zap, MessageCircle, Info } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
 import confetti from 'canvas-confetti';
 
 const Result = () => {
   const location = useLocation();
   const navigate = useNavigate();
-  const { scoreData, isFinished, isAborted } = location.state || {
+  const { scoreData, isFinished, isAborted, quality } = location.state || {
     scoreData: { compressions: 0, isBpmOk: false, isTiltOk: false, medianBpm: 0, medianTilt: 0 },
     isFinished: false,
     isAborted: false
@@ -15,6 +15,14 @@ const Result = () => {
 
   const isRhythmOk = scoreData.isBpmOk;
   const isTiltOk = scoreData.isTiltOk;
+
+  // 0. 結果の確かさ（ビデオ評価で気になる点があったとき「参考値です」と添える）
+  const QUALITY_NOTES = {
+    gap:   '解析中に端末の処理が追いつかない部分がありました。ほかのアプリを閉じて、もう一度お試しください。',
+    pose:  '体が映っていない場面がありました。真横から全身が映るように撮影してください。',
+    count: '圧迫の一部を読み取れなかった可能性があります。真横から、腕の動きがよく見える距離で撮影してください（途中で圧迫を止めた場合もこの表示になります）。',
+  };
+  const qualityNotes = (quality?.warnings || []).map(w => QUALITY_NOTES[w]).filter(Boolean);
 
   // 1. リズムの評価
   const rhythmEval = isRhythmOk
@@ -96,6 +104,24 @@ const Result = () => {
             </motion.div>
           ) : (
             <motion.div key="normal">
+              {/* 参考値の注意書き */}
+              {qualityNotes.length > 0 && (
+                <div role="note" style={{ background: '#FFF7E6', border: '3px solid #F5B94A', borderRadius: '24px', padding: '18px 20px', marginBottom: '20px' }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '8px' }}>
+                    <Info size={22} color="#B45309" />
+                    <h3 style={{ fontWeight: 900, fontSize: '1.05rem', color: '#92400E', margin: 0 }}>この結果は参考値です</h3>
+                  </div>
+                  <p style={{ fontSize: '0.85rem', fontWeight: 'bold', color: '#92400E', lineHeight: 1.6, margin: '0 0 8px' }}>
+                    撮り直すと、より正確に評価できます。
+                  </p>
+                  <ul style={{ margin: 0, paddingLeft: '1.2em', display: 'flex', flexDirection: 'column', gap: '6px' }}>
+                    {qualityNotes.map((text, i) => (
+                      <li key={i} style={{ fontSize: '0.82rem', fontWeight: 'bold', color: '#7C4A03', lineHeight: 1.5 }}>{text}</li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+
               {/* 総合評価エリア */}
               <motion.div
                 initial={{ scale: 0.9, opacity: 0 }}
