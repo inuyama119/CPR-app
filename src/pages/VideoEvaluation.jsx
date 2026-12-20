@@ -101,6 +101,13 @@ const VideoEvaluation = () => {
     if (poseEngine === 'worker') postToPoseWorker({ type: 'cancel', runId: runIdRef.current });
   };
 
+  // 骨格の線を消す（体を見失ったとき・動画を選び直したとき・解析し直すとき）
+  const clearOverlay = () => {
+    const c = canvasRef.current;
+    if (c && c.width > 0) c.getContext('2d').clearRect(0, 0, c.width, c.height);
+    perfRef.current.overlayCleared = true;
+  };
+
   useEffect(() => {
     let alive = true;
     if (!isAIReady()) {
@@ -154,6 +161,7 @@ const VideoEvaluation = () => {
       isAnalyzingRef.current = false;
       stopLoop();
       cancelWorkerRun();
+      clearOverlay();
       setIsProcessing(false);
       setFinishing(false);
       setVideoError(null);
@@ -186,6 +194,7 @@ const VideoEvaluation = () => {
     runIdRef.current = runId;
     statsRef.current = newStats();
     perfRef.current = newPerf();
+    clearOverlay();
     const video = videoRef.current;
     video.playbackRate = 1;
     setVideoError(null);
@@ -583,6 +592,7 @@ const VideoEvaluation = () => {
       const found = !!(results.landmarks && results.landmarks.length > 0);
       trackPose(mediaTime, found);
       if (found) processFrame(results.landmarks[0], mediaTime);
+      else if (!perf.overlayCleared) clearOverlay();
       perf.errStreak = 0;
     } catch (e) {
       console.warn("MediaPipe inference error:", e);
@@ -810,6 +820,8 @@ const VideoEvaluation = () => {
       if (msg.lms) {
         const inSync = !!video && !perf.captureDone && Math.abs(video.currentTime - msg.t) < SKELETON_MAX_LAG_SEC;
         processFrame(msg.lms, msg.t, inSync);
+      } else if (!perf.overlayCleared) {
+        clearOverlay();   // 体を見失ったら、前の線を残さない
       }
       if (!perf.captureDone) updateUi(msg.t);
     }
