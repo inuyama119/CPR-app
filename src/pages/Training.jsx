@@ -703,7 +703,7 @@ const Training = () => {
 
         {/* ── 待機中: プライバシー表記 ── */}
         <div style={{ display: isCounting ? 'none' : 'flex', alignItems: 'center', justifyContent: 'center', gap: '6px', fontSize: '0.75rem', color: '#10B981', fontWeight: 700, flexShrink: 0 }}>
-          <ShieldCheck size={14} />
+          <ShieldCheck size={14} style={{ flexShrink: 0 }} />
           映像は端末の外に送信せず、保存もしません
         </div>
 

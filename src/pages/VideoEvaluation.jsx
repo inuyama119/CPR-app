@@ -861,7 +861,7 @@ const VideoEvaluation = () => {
               <div style={{ display: 'flex', flexDirection: 'column', gap: '20px', marginBottom: '40px' }}>
                 <div style={{ background: '#F8F9FA', padding: '24px', borderRadius: '24px', display: 'flex', flexDirection: 'column', gap: '16px' }}>
                   <div style={{ display: 'flex', gap: '16px', alignItems: 'center', marginBottom: '12px' }}>
-                    <User2 color="var(--primary)" size={28} />
+                    <User2 color="var(--primary)" size={28} style={{ flexShrink: 0 }} />
                     <h4 style={{ margin: 0, fontSize: '1rem', fontWeight: 900 }}>① 真横から全身を写してください</h4>
                   </div>
                   <div style={{
@@ -933,7 +933,7 @@ const VideoEvaluation = () => {
                   </div>
                 </div>
                 <div style={{ background: '#F8F9FA', padding: '24px', borderRadius: '24px', display: 'flex', gap: '16px', alignItems: 'center' }}>
-                  <Clock color="var(--primary)" size={28} />
+                  <Clock color="var(--primary)" size={28} style={{ flexShrink: 0 }} />
                   <div>
                     <h4 style={{ margin: '0 0 6px', fontSize: '1rem', fontWeight: 900 }}>② 動画は20秒程度が推奨です</h4>
                     <p style={{ margin: 0, fontSize: '0.85rem', fontWeight: 'bold', color: '#555', lineHeight: 1.5 }}>

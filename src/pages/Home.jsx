@@ -52,7 +52,7 @@ const Home = () => {
             className="btn-pop" 
             style={{ width: '100%', textDecoration: 'none' }}
           >
-            <Activity size={24} />
+            <Activity size={24} style={{ flexShrink: 0 }} />
             姿勢復習モード
           </Link>
           <p style={{ fontSize: '0.8rem', color: 'var(--text-gray)', marginTop: '-8px', marginBottom: '8px' }}>
@@ -87,7 +87,7 @@ const Home = () => {
                 marginTop: '12px'
               }}
             >
-              <ClipboardCheck size={24} />
+              <ClipboardCheck size={24} style={{ flexShrink: 0 }} />
               アンケートに協力する
             </a>
           )}
