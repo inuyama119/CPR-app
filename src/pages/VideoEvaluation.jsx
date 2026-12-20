@@ -52,6 +52,7 @@ const VideoEvaluation = () => {
   const [debugData, setDebugData] = useState({ tilt: 0, compressions: 0 });
   const [showInstructions, setShowInstructions] = useState(true);
   const [finishing, setFinishing] = useState(false);   // 再生は終わり、残りのコマを解析中（ワーカー方式）
+  const [finishInfo, setFinishInfo] = useState({ pct: 0, remainSec: null });   // 仕上げ中の進み具合と残り時間の目安
 
   const newStats = () => ({
     tiltValues: [], bpmValues: [], lastY: -1, prevDiff: null, prevTime: null,
@@ -68,6 +69,9 @@ const VideoEvaluation = () => {
     // ワーカー方式
     cap: null, capCtx: null, pending: 0, throttled: false, captureDone: false, fillDone: false, finishTimer: null, lastResultAt: 0, overlayCleared: false,
     capturedTimes: [], results: [], seg: 0, filled: 0, lastProgressAt: 0, errStreak: 0,
+    // 解析の進み具合: 送ったコマ（sent）と結果が返ったコマ（received）。仕上げ中は、解析し直す分も足した
+    // 全体（finishTotal）に対する received の割合を出す（再生中の進捗から途切れずに続く）。msEma は1コマの推論時間
+    sent: 0, received: 0, finishTotal: 0, fillLeft: 0, msEma: 0, gapEma: 0,   // gapEma: 結果が続けて返ってくる間隔（実際の処理の速さ）
   });
   const perfRef = useRef(newPerf());
 
@@ -432,6 +436,7 @@ const VideoEvaluation = () => {
       const bitmap = cap.transferToImageBitmap();
       if (perf.pending === 0) perf.lastProgressAt = nowMs();   // 待ちが無い状態から送ったときを起点にする
       perf.pending += 1;
+      perf.sent += 1;
       postToPoseWorker({ type: 'frame', runId, seg, keep, t, bitmap }, [bitmap]);
       return true;
     } catch (e) {
@@ -472,28 +477,48 @@ const VideoEvaluation = () => {
   });
 
   // 取りこぼした所に戻って解析し直す（映像はすでに最後まで流し終えているので、見た目には影響しない）
-  const fillGaps = async (video, runId, endAt) => {
+  // どのコマを解析し直すかの一覧を作る（先に数が分かるので、仕上げ中の進み具合を正しく出せる）
+  const planFill = (endAt) => {
     const perf = perfRef.current;
+    const jobs = [];
     let budget = FILL_MAX_FRAMES;
     for (const [a, b] of findGaps(endAt)) {
       if (budget <= 0) break;
       perf.seg += 1;
       const seg = perf.seg;
       // 助走: 抜けの手前の数コマを流して、AI の追跡と平滑化を落ち着かせる（結果には使わない）
-      const times = [];
       for (let k = FILL_LEADIN; k >= 1; k--) {
         const x = a - k * SAMPLE_SEC;
-        if (x >= perf.startAt) times.push([x, false]);
+        if (x >= perf.startAt) jobs.push({ x, keep: false, seg });
       }
-      for (let x = a + SAMPLE_SEC; x < b - SAMPLE_SEC * 0.5 && budget > 0; x += SAMPLE_SEC, budget--) times.push([x, true]);
-      for (const [x, keep] of times) {
-        if (!isAnalyzingRef.current || runIdRef.current !== runId) return;
-        await seekTo(video, x);
-        if (!isAnalyzingRef.current || runIdRef.current !== runId) return;
-        if (sendFrame(video, runId, x, seg, keep) && keep) perf.filled += 1;
-        armFinishTimer();
-      }
+      for (let x = a + SAMPLE_SEC; x < b - SAMPLE_SEC * 0.5 && budget > 0; x += SAMPLE_SEC, budget--) jobs.push({ x, keep: true, seg });
     }
+    return jobs;
+  };
+
+  const runFill = async (video, runId, jobs) => {
+    const perf = perfRef.current;
+    for (const { x, keep, seg } of jobs) {
+      if (!isAnalyzingRef.current || runIdRef.current !== runId) return;
+      await seekTo(video, x);
+      if (!isAnalyzingRef.current || runIdRef.current !== runId) return;
+      perf.fillLeft -= 1;
+      if (sendFrame(video, runId, x, seg, keep) && keep) perf.filled += 1;
+      armFinishTimer();
+    }
+  };
+
+  // 仕上げ中の進み具合と残り時間の目安を画面に出す
+  const updateFinish = (force = false) => {
+    const perf = perfRef.current;
+    const now = nowMs();
+    if (!force && now - perf.lastUi < UI_UPDATE_MS) return;
+    perf.lastUi = now;
+    const pct = perf.finishTotal > 0 ? Math.min(100, (perf.received / perf.finishTotal) * 100) : 100;
+    // 残り = 処理待ちのコマ × 1コマの推論時間 ＋ これから解析し直すコマ（移動の時間も見込む）
+    const perFrame = perf.gapEma || (perf.msEma || 80) + 10;
+    const remainSec = (Math.max(0, perf.pending) * perFrame + Math.max(0, perf.fillLeft) * (perFrame + 60)) / 1000;
+    setFinishInfo({ pct, remainSec });
   };
 
   // 数える区間の終わりまで流し終えた。抜けた所を解析し直し、残りのコマの結果がそろったら結果へ
@@ -507,10 +532,14 @@ const VideoEvaluation = () => {
     video.onended = null;
     video.pause();
     const runId = runIdRef.current;
-    setFinishing(true);
-    armFinishTimer();
     const endAt = (isFinite(video.duration) ? video.duration : 0) - SKIP_SEC;
-    await fillGaps(video, runId, endAt);
+    const jobs = planFill(endAt);
+    perf.finishTotal = perf.sent + jobs.length;
+    perf.fillLeft = jobs.length;
+    setFinishing(true);
+    updateFinish(true);
+    armFinishTimer();
+    await runFill(video, runId, jobs);
     if (!isAnalyzingRef.current || runIdRef.current !== runId) return;
     perf.fillDone = true;
     if (perf.pending <= 0) finalizeAnalysis();
@@ -720,6 +749,7 @@ const VideoEvaluation = () => {
     setProgress(100);
     setIsProcessing(false);
     setFinishing(false);
+    setFinishInfo({ pct: 0, remainSec: null });
     const perf = perfRef.current;
     if (poseEngine === 'worker') {
       // ワーカー方式: 再生中の結果と、後から解析し直した所の結果を時刻順に並べて、最初から数え直す
@@ -763,9 +793,18 @@ const VideoEvaluation = () => {
     if (!isAnalyzingRef.current || msg.runId !== runIdRef.current) return;   // 古い回の結果
     const perf = perfRef.current;
     const video = videoRef.current;
+    const now = nowMs();
+    // 処理待ちがあるあいだの結果の間隔 = 実際に1コマ片付く速さ（推論以外の待ちも含む）
+    if (perf.lastResultAt && perf.pending > 1) {
+      const gap = now - perf.lastResultAt;
+      perf.gapEma = perf.gapEma ? 0.85 * perf.gapEma + 0.15 * gap : gap;
+    }
     perf.pending -= 1;
-    perf.lastResultAt = nowMs();
+    perf.lastResultAt = now;
     perf.lastProgressAt = perf.lastResultAt;
+    if (typeof msg.ms === 'number') perf.msEma = perf.msEma ? 0.8 * perf.msEma + 0.2 * msg.ms : msg.ms;
+    perf.received += 1;
+    if (perf.captureDone) updateFinish();
     if (msg.error) {
       console.warn('MediaPipe inference error:', msg.error);
       perf.errStreak += 1;
@@ -782,7 +821,7 @@ const VideoEvaluation = () => {
         const inSync = !!video && !perf.captureDone && Math.abs(video.currentTime - msg.t) < 0.25;
         processFrame(msg.lms, msg.t, inSync);
       }
-      updateUi(msg.t, perf.captureDone);
+      if (!perf.captureDone) updateUi(msg.t);
     }
 
     if (perf.throttled && perf.pending <= RESUME_BACKLOG && video) {
@@ -956,13 +995,44 @@ const VideoEvaluation = () => {
                 </div>
               )}
 
-              {isProcessing && (
+              {/* 仕上げ中: 動画は流し終え、残りのコマを AI が解析している。待っていることがはっきり分かるように大きく出す */}
+              {isProcessing && finishing && (
+                <div role="status" aria-live="polite" style={{
+                  position: 'absolute', inset: 0, zIndex: 20, display: 'flex', alignItems: 'center', justifyContent: 'center',
+                  gap: '16px', padding: '12px 18px', color: 'white',
+                  background: 'rgba(20, 24, 31, 0.72)', backdropFilter: 'blur(4px)', WebkitBackdropFilter: 'blur(4px)',
+                }}>
+                  <div style={{ position: 'relative', width: '68px', height: '68px', flexShrink: 0 }}>
+                    <svg viewBox="0 0 68 68" width="68" height="68" style={{ transform: 'rotate(-90deg)' }}>
+                      <circle cx="34" cy="34" r="29" fill="none" stroke="rgba(255,255,255,0.18)" strokeWidth="7" />
+                      <circle cx="34" cy="34" r="29" fill="none" stroke="var(--secondary)" strokeWidth="7" strokeLinecap="round"
+                        strokeDasharray={2 * Math.PI * 29} strokeDashoffset={2 * Math.PI * 29 * (1 - finishInfo.pct / 100)}
+                        style={{ transition: 'stroke-dashoffset 0.3s linear' }} />
+                    </svg>
+                    <div style={{ position: 'absolute', inset: 0, display: 'flex', alignItems: 'center', justifyContent: 'center', fontWeight: 900, fontSize: '1rem', fontVariantNumeric: 'tabular-nums' }}>
+                      {Math.round(finishInfo.pct)}%
+                    </div>
+                  </div>
+                  <div style={{ textAlign: 'left', minWidth: 0 }}>
+                    <div style={{ fontWeight: 900, fontSize: '1rem', marginBottom: '4px' }}>結果をまとめています</div>
+                    <div style={{ fontSize: '0.78rem', fontWeight: 700, opacity: 0.85, lineHeight: 1.5 }}>
+                      AIが残りの動きを確認しています
+                    </div>
+                    <div style={{ fontSize: '0.78rem', fontWeight: 900, color: 'var(--secondary)', lineHeight: 1.5, minHeight: '1.5em' }}>
+                      {finishInfo.remainSec !== null && finishInfo.remainSec >= 1 ? `あと約 ${Math.ceil(finishInfo.remainSec)} 秒` : 'まもなく完了します'}
+                    </div>
+                    <div style={{ fontSize: '0.68rem', fontWeight: 700, opacity: 0.65, marginTop: '2px' }}>終わると自動で結果画面に移ります</div>
+                  </div>
+                </div>
+              )}
+
+              {isProcessing && !finishing && (
                 <div style={{ position: 'absolute', bottom: '20px', left: '20px', right: '20px', zIndex: 20 }}>
                   <div style={{ height: '8px', background: 'rgba(255,255,255,0.2)', borderRadius: '4px', overflow: 'hidden', marginBottom: '8px' }}>
                     {/* 幅ではなく transform で伸ばす。推論でメインスレッドが詰まっていても滑らかに動く */}
                     <div style={{ width: '100%', height: '100%', background: 'var(--secondary)', transformOrigin: 'left center', transform: `scaleX(${progress / 100})`, transition: 'transform 0.25s linear' }} />
                   </div>
-                  <div style={{ color: 'white', fontSize: '0.75rem', fontWeight: 900, textAlign: 'center' }}>{finishing ? '仕上げ中' : '解析中'}: {Math.round(progress)}%</div>
+                  <div style={{ color: 'white', fontSize: '0.75rem', fontWeight: 900, textAlign: 'center' }}>解析中: {Math.round(progress)}%</div>
                 </div>
               )}
             </>
