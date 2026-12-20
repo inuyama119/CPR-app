@@ -64,7 +64,11 @@ const Result = () => {
   // 4. アドバイスの簡略化 (中央値などの専門用語を排除)
   const advices = [];
   if (!isRhythmOk) {
-    advices.push(`【リズム】1分間に100〜120回の一定のリズムに達していません。復習モードの音をよく聞いて、テンポを合わせる練習をしましょう。`);
+    // 速すぎる・遅すぎるで伝え方を分ける（数値そのものは出さない）
+    const tooFast = (scoreData.medianBpm || 0) > 120;
+    advices.push(tooFast
+      ? `【リズム】押すテンポが少し速すぎます。1分間に100〜120回が目安です。姿勢復習モードのリズム音に合わせて、テンポを整える練習をしましょう。`
+      : `【リズム】押すテンポが少し遅めです。1分間に100〜120回が目安です。姿勢復習モードのリズム音に合わせて、テンポを上げる練習をしましょう。`);
   }
   if (!isTiltOk) {
     advices.push(`【姿勢】腕が少し斜めになっています。肩の真下に手を置き、真上から真っ直ぐに体重を乗せて押すことを意識しましょう。`);
@@ -87,7 +91,7 @@ const Result = () => {
         
         <header style={{ textAlign: 'center', marginBottom: '24px', marginTop: '8px' }}>
           <h1 style={{ fontSize: '1.6rem', fontWeight: 900, color: 'var(--text-dark)', marginBottom: '4px' }}>診断レポート</h1>
-          <p style={{ color: 'var(--text-gray)', fontWeight: 'bold', fontSize: '0.8rem' }}>解析モデル：Standard Edition</p>
+          <p style={{ color: 'var(--text-gray)', fontWeight: 'bold', fontSize: '0.8rem' }}>AIによる解析結果</p>
         </header>
 
         <AnimatePresence mode="wait">
@@ -100,7 +104,7 @@ const Result = () => {
             >
               <AlertTriangle size={64} color="var(--primary)" style={{ margin: '0 auto 20px' }} />
               <h2 style={{ fontSize: '1.4rem', fontWeight: 900, color: 'var(--text-dark)', marginBottom: '12px' }}>計測を中断しました</h2>
-              <p style={{ fontSize: '0.95rem', color: 'var(--text-gray)', fontWeight: 'bold', lineHeight: 1.6 }}>撮影状況によりデータが取得できませんでした。撮影のコツを確認して再度挑戦してみましょう。</p>
+              <p style={{ fontSize: '0.95rem', color: 'var(--text-gray)', fontWeight: 'bold', lineHeight: 1.6 }}>撮影状況によりデータが取得できませんでした。「解析のコツ」を確認して、もう一度挑戦してみましょう。</p>
             </motion.div>
           ) : (
             <motion.div key="normal">

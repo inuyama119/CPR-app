@@ -934,18 +934,23 @@ const VideoEvaluation = () => {
                 </div>
                 <div style={{ background: '#F8F9FA', padding: '24px', borderRadius: '24px', display: 'flex', gap: '16px', alignItems: 'center' }}>
                   <Clock color="var(--primary)" size={28} />
-                  <h4 style={{ margin: 0, fontSize: '1rem', fontWeight: 900 }}>② 動画は20秒程度が推奨です</h4>
+                  <div>
+                    <h4 style={{ margin: '0 0 6px', fontSize: '1rem', fontWeight: 900 }}>② 動画は20秒程度が推奨です</h4>
+                    <p style={{ margin: 0, fontSize: '0.85rem', fontWeight: 'bold', color: '#555', lineHeight: 1.5 }}>
+                      撮影を始めてから押し始め、押し終わってから撮影を止めてください（最初と最後の3秒は数えません）
+                    </p>
+                  </div>
                 </div>
                 <div style={{ background: '#FFF0F3', padding: '24px', borderRadius: '24px', display: 'flex', gap: '16px', border: '2px solid #FFD1DC' }}>
                   <AlertCircle color="var(--primary)" size={28} style={{ flexShrink: 0 }} />
                   <p style={{ margin: 0, fontSize: '0.85rem', fontWeight: 'bold', color: '#333', lineHeight: 1.5 }}>
-                    撮影環境（距離など）によっては正しく測定出来ない場合があります。その場合はもう一度撮影してみてください。
+                    体全体と腕の動きが画面に収まる距離で撮影してください。撮影環境によっては正しく測定できない場合があります。その場合はもう一度撮影してみてください。
                   </p>
                 </div>
               </div>
 
               <button onClick={() => setShowInstructions(false)} className="btn-pop" style={{ width: '100%', padding: '18px', fontSize: '1.1rem' }}>
-                確認しました
+                わかりました
               </button>
             </div>
           </motion.div>
