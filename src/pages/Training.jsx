@@ -1,6 +1,6 @@
 import { useState, useRef, useEffect } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { ArrowLeft, Play, Square, Heart, Activity, Camera, ShieldCheck, Volume2, VolumeX, CircleAlert } from 'lucide-react';
+import { ArrowLeft, Play, Square, Heart, Activity, Camera, ShieldCheck, Volume2, VolumeX, CircleAlert, CircleCheck } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
 import cprImg from '../assets/cpr_illustration.png';
 import { MotionSignal, BeatDetector, median } from '../lib/cpr-rhythm-core.js';
@@ -45,6 +45,10 @@ const SAMPLE_KEEP_MS = 6000;
 const UI_UPDATE_MS   = 250;
 const MAX_INTERVALS  = 8;
 const WARMUP_MS      = 1500;
+// 待機中の映り方チェック: 直近 3 秒に上下の動きを 2 回とらえたら「動きが見えています」
+// （練習中と同じ測り方で見るので、ここで OK ならそのまま測れる。止めても 3 秒は OK のまま）
+const PREVIEW_WINDOW_MS = 3000;
+const PREVIEW_MIN_BEATS = 2;
 // ─────────────────────────────────────────────────────────────────────────────
 
 const BPM_LOW  = 100;
@@ -135,6 +139,9 @@ const Training = () => {
   const [beatCount,      setBeatCount]      = useState(0);
   const [motionDetected, setMotionDetected] = useState(false);
   const [cameraError,    setCameraError]    = useState(null);
+  const [previewOk,      setPreviewOk]      = useState(false);   // 待機中、上下の動きをとらえられているか
+  // 待機中の映り方チェック用（練習中の計測とは別に持つ。開始・停止の切り替わりで互いを止めないように）
+  const previewRef = useRef({ running: false, vfc: null, raf: null, signal: null, detector: null, beats: [], lastUi: 0 });
 
   // ── メトロノーム ────────────────────────────────────────────────────────────
   // リズム音 OFF のあいだもスケジューラは回し続け、鳴らす瞬間に判定する。
@@ -250,6 +257,58 @@ const Training = () => {
     }
     vfcIdRef.current = null;
   };
+
+  // ── 待機中の映り方チェック ────────────────────────────────────────────────────
+  const previewFrame = () => {
+    const video  = videoRef.current;
+    const canvas = offscreenCanvas.current;
+    const pv     = previewRef.current;
+    if (!video || video.readyState < 2 || !canvas || !pv.signal) return;
+    const ctx2d = canvas.getContext('2d', { willReadFrequently: true });
+    ctx2d.drawImage(video, 0, 0, CAM_W, CAM_H);
+    const t = performance.now();
+    const sample = pv.signal.push(ctx2d.getImageData(0, 0, CAM_W, CAM_H).data, t);
+    if (pv.detector.push(sample)) pv.beats.push(t);
+    while (pv.beats.length && pv.beats[0] < t - PREVIEW_WINDOW_MS) pv.beats.shift();
+    if (t - pv.lastUi >= UI_UPDATE_MS) {
+      pv.lastUi = t;
+      setPreviewOk(pv.beats.length >= PREVIEW_MIN_BEATS && pv.detector.motionPresent);   // 今も動いていること
+    }
+  };
+
+  useEffect(() => {
+    if (camState !== 'on' || isCounting) return undefined;
+    const video = videoRef.current;
+    if (!video) return undefined;
+    const pv = previewRef.current;
+    pv.signal = new MotionSignal(CAM_W, CAM_H);
+    pv.detector = new BeatDetector();
+    pv.beats = [];
+    pv.lastUi = 0;
+    pv.running = true;
+    if (typeof video.requestVideoFrameCallback === 'function') {
+      const step = () => {
+        if (!pv.running) return;
+        previewFrame();
+        pv.vfc = video.requestVideoFrameCallback(step);
+      };
+      pv.vfc = video.requestVideoFrameCallback(step);
+    } else {
+      const step = () => {
+        if (!pv.running) return;
+        previewFrame();
+        pv.raf = requestAnimationFrame(step);
+      };
+      pv.raf = requestAnimationFrame(step);
+    }
+    return () => {
+      pv.running = false;
+      if (pv.vfc !== null && typeof video.cancelVideoFrameCallback === 'function') video.cancelVideoFrameCallback(pv.vfc);
+      if (pv.raf !== null) cancelAnimationFrame(pv.raf);
+      pv.vfc = null; pv.raf = null; pv.signal = null; pv.detector = null; pv.beats = [];
+      setPreviewOk(false);
+    };
+  }, [camState, isCounting]);
 
   // ── カメラ ─────────────────────────────────────────────────────────────────
   // カメラは練習とは独立に開いておく。待機画面で許可して映り方を確かめ、
@@ -592,6 +651,8 @@ const Training = () => {
           <div style={{
             background: '#1B1B1B', borderRadius: '18px', overflow: 'hidden', position: 'relative',
             aspectRatio: isCounting ? '1 / 1' : '4 / 3',
+            boxShadow: !isCounting && camState === 'on' && previewOk ? `0 0 0 3px ${C_GOOD}` : 'none',
+            transition: 'box-shadow 0.3s ease',
           }}>
             <video ref={videoRef} playsInline muted style={{
               position: 'absolute', inset: 0, width: '100%', height: '100%',
@@ -601,9 +662,24 @@ const Training = () => {
 
             {camState === 'on' ? (
               !isCounting && (
-                <div style={{ position: 'absolute', left: 0, right: 0, bottom: 0, padding: '8px', background: 'linear-gradient(transparent, rgba(0,0,0,0.6))', color: 'white', fontSize: '0.8rem', fontWeight: 700, textAlign: 'center' }}>
-                  頭が映っているか確認してください
-                </div>
+                previewOk ? (
+                  <div role="status" style={{
+                    position: 'absolute', left: 0, right: 0, bottom: 0, padding: '10px 8px',
+                    background: 'linear-gradient(transparent, rgba(6, 95, 70, 0.92) 45%)', color: 'white',
+                    fontSize: '0.85rem', fontWeight: 900, textAlign: 'center', lineHeight: 1.45,
+                    display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '2px',
+                  }}>
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
+                      <CircleCheck size={18} /> 動きが見えています
+                    </span>
+                    <span style={{ fontSize: '0.75rem', fontWeight: 700, opacity: 0.9 }}>この位置で練習を始められます</span>
+                  </div>
+                ) : (
+                  <div role="status" style={{ position: 'absolute', left: 0, right: 0, bottom: 0, padding: '8px', background: 'linear-gradient(transparent, rgba(0,0,0,0.6))', color: 'white', fontSize: '0.8rem', fontWeight: 700, textAlign: 'center', lineHeight: 1.45 }}>
+                    頭が映っているか確認してください<br />
+                    <span style={{ fontSize: '0.75rem', opacity: 0.85 }}>押す動きをしてみると、映り方を確かめられます</span>
+                  </div>
+                )
               )
             ) : (
               <div style={{
