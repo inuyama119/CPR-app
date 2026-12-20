@@ -3,8 +3,9 @@
 //
 // 動かし方は2通り:
 //   'worker' … 画面とは別の作業場所（Web Worker）で推論する。動画を通常の速さで流したまま解析できる。
-//   'main'   … 画面と同じ場所で推論する（以前からの方式）。ワーカーで AI を作れない端末
-//              （iOS 16 以前の Safari など）向けの予備。推論が遅い端末では再生を遅くして解析する。
+//   'main'   … 画面と同じ場所で推論する。ワーカーで AI を作れない端末向けの予備。
+//              こちらも動画は通常の速さで流す（再生中は表示用に休みながら推論し、再生後に流し直して全部のコマを解析する）。
+//              画面側からは、ワーカーと同じ受け渡し（postToPoseWorker → 結果の受け取り）で使える。
 // 起動時にワーカーを試し、だめなら 'main' に切り替える。
 import { FilesetResolver, PoseLandmarker } from '@mediapipe/tasks-vision';
 import { WASM_URL, MODEL_URL, POSE_OPTIONS } from './poseConfig.js';
@@ -13,6 +14,7 @@ export let globalPoseLandmarker = null;   // 'main' のときの AI
 export let poseEngine = null;             // 'worker' | 'main' | null（未準備）
 export let poseDelegate = null;           // 'GPU' | 'CPU'（AI をどちらで動かしているか）
 export let aiLoadError = null;
+export let workerFailReason = null;       // ワーカー方式を使えなかった理由（実機での確認用に画面に出す）
 let aiLoadPromise = null;
 
 export const nowMs = () => performance.now();
@@ -41,7 +43,41 @@ const WORKER_INIT_TIMEOUT_MS = 90000;   // 回線が遅いとモデル（約9MB�
 
 // 解析結果の受け取り先を登録する（ビデオ評価画面が1つだけ登録する）
 export const setPoseWorkerListener = (fn) => { workerListener = fn; };
-export const postToPoseWorker = (msg, transfer) => poseWorker?.postMessage(msg, transfer || []);
+// 'worker' のときはワーカーへ送る。'main' のときはこの場で推論し、ワーカーと同じ形の結果をすぐ返す
+export const postToPoseWorker = (msg, transfer) => {
+  if (poseEngine === 'main') { runOnMain(msg); return; }
+  poseWorker?.postMessage(msg, transfer || []);
+};
+
+// 'main' 用: 1コマ推論して結果を返す（pose.worker.js の pump と同じ約束事）。
+// msg.source は動画そのもの（写し取らずに、今表示しているコマをそのまま渡す）
+let mainKey = '';
+let mainBase = 0;
+const runOnMain = (msg) => {
+  if (msg.type !== 'frame') return;   // 'cancel': こちらには処理待ちのコマが無い
+  const { runId, seg = 0, keep = true, t, source } = msg;
+  let lms = null;
+  let error = null;
+  const t0 = nowMs();
+  try {
+    // 回や区切りが変わったら、タイムスタンプを1秒先に進めて基準を取り直す（逆戻りさせない）
+    const key = `${runId}:${seg}`;
+    if (key !== mainKey) {
+      mainKey = key;
+      mainBase = lastDetectTs + 1000 - t * 1000;
+    }
+    const r = globalPoseLandmarker.detectForVideo(source, nextDetectTs(mainBase + t * 1000));
+    if (r.landmarks && r.landmarks.length > 0) {
+      // 評価に使う肩・肘・手首（11〜16）だけを写し取る（ワーカーと同じ形。AI 側の値の使い回しの影響を受けない）
+      const src = r.landmarks[0];
+      lms = new Array(17).fill(null);
+      for (let i = 11; i <= 16; i++) lms[i] = { x: src[i].x, y: src[i].y, visibility: src[i].visibility };
+    }
+  } catch (e) {
+    error = String(e?.message || e);
+  }
+  workerListener?.({ type: 'result', runId, seg, keep, t, lms, error, ms: nowMs() - t0, queued: 0 });
+};
 
 const initWorker = () => new Promise((resolve) => {
   let w;
@@ -49,6 +85,7 @@ const initWorker = () => new Promise((resolve) => {
     w = new Worker(new URL('./pose.worker.js', import.meta.url), { type: 'module' });
   } catch (e) {
     console.warn('AI: ワーカーを作れないため画面側で動かします', e);
+    workerFailReason = `ワーカー作成不可: ${e?.message || e}`;
     resolve(false);
     return;
   }
@@ -65,6 +102,7 @@ const initWorker = () => new Promise((resolve) => {
       w.onerror = (e) => console.warn('AI(worker) error', e.message);
     } else {
       console.warn('AI: ワーカーで AI を作れなかったため画面側で動かします', err);
+      workerFailReason = String(err || '不明');
       w.terminate();
     }
     resolve(ok);
@@ -120,9 +158,10 @@ export const preloadAIModel = () => {
   aiLoadError = null;
   aiLoadPromise = (async () => {
     try {
-      const canUseWorker = typeof Worker !== 'undefined' && typeof OffscreenCanvas !== 'undefined'
-        && forcedEngine() !== 'main';
-      if (canUseWorker && await initWorker()) {
+      workerFailReason = typeof Worker === 'undefined' ? 'Worker 未対応'
+        : typeof OffscreenCanvas === 'undefined' ? 'OffscreenCanvas 未対応'
+        : forcedEngine() === 'main' ? 'engine=main 指定' : null;
+      if (!workerFailReason && await initWorker()) {
         poseEngine = 'worker';
       } else {
         await initMain();
