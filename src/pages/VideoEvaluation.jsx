@@ -23,6 +23,7 @@ const CAPTURE_MAX_PX = 480;   // 写し取るコマの長辺（AI の入力は 2
 const MAX_BACKLOG    = 90;    // 処理待ちのコマがこれを超えたら（約6秒分）、メモリを守るため一時停止して待つ
 const RESUME_BACKLOG = 30;    // 一時停止したとき、処理待ちがここまで減ったら再生を再開する
 const FINISH_STUCK_MS = 15000; // これだけ AI の結果が返らなければ「AI が止まった」とみなして作り直す
+const SKELETON_MAX_LAG_SEC = 1.0;   // 骨格の線を重ねる、映像と解析の時刻のずれの上限
 const ERROR_STREAK_MAX = 5;   // 推論がこの回数続けて失敗したら「AI が止まった」とみなして作り直す
 const FILL_MAX_FRAMES = 90;   // 再生中に取りこぼした所を、再生後に戻って解析し直す上限（約6秒分）
 const FILL_LEADIN     = 4;    // 解析し直す所の手前から何コマ前を助走として流すか（結果には使わない）
@@ -52,7 +53,7 @@ const VideoEvaluation = () => {
   const [debugData, setDebugData] = useState({ tilt: 0, compressions: 0 });
   const [showInstructions, setShowInstructions] = useState(true);
   const [finishing, setFinishing] = useState(false);   // 再生は終わり、残りのコマを解析中（ワーカー方式）
-  const [finishInfo, setFinishInfo] = useState({ pct: 0, remainSec: null });   // 仕上げ中の進み具合と残り時間の目安
+  const [finishInfo, setFinishInfo] = useState({ pct: 0 });   // 仕上げ中の進み具合
 
   const newStats = () => ({
     tiltValues: [], bpmValues: [], lastY: -1, prevDiff: null, prevTime: null,
@@ -70,8 +71,8 @@ const VideoEvaluation = () => {
     cap: null, capCtx: null, pending: 0, throttled: false, captureDone: false, fillDone: false, finishTimer: null, lastResultAt: 0, overlayCleared: false,
     capturedTimes: [], results: [], seg: 0, filled: 0, lastProgressAt: 0, errStreak: 0,
     // 解析の進み具合: 送ったコマ（sent）と結果が返ったコマ（received）。仕上げ中は、解析し直す分も足した
-    // 全体（finishTotal）に対する received の割合を出す（再生中の進捗から途切れずに続く）。msEma は1コマの推論時間
-    sent: 0, received: 0, finishTotal: 0, fillLeft: 0, msEma: 0, gapEma: 0,   // gapEma: 結果が続けて返ってくる間隔（実際の処理の速さ）
+    // 全体（finishTotal）に対する received の割合を出す（再生中の進捗から途切れずに続く）
+    sent: 0, received: 0, finishTotal: 0,
   });
   const perfRef = useRef(newPerf());
 
@@ -502,23 +503,19 @@ const VideoEvaluation = () => {
       if (!isAnalyzingRef.current || runIdRef.current !== runId) return;
       await seekTo(video, x);
       if (!isAnalyzingRef.current || runIdRef.current !== runId) return;
-      perf.fillLeft -= 1;
       if (sendFrame(video, runId, x, seg, keep) && keep) perf.filled += 1;
       armFinishTimer();
     }
   };
 
-  // 仕上げ中の進み具合と残り時間の目安を画面に出す
+  // 仕上げ中の進み具合を画面に出す
   const updateFinish = (force = false) => {
     const perf = perfRef.current;
     const now = nowMs();
     if (!force && now - perf.lastUi < UI_UPDATE_MS) return;
     perf.lastUi = now;
     const pct = perf.finishTotal > 0 ? Math.min(100, (perf.received / perf.finishTotal) * 100) : 100;
-    // 残り = 処理待ちのコマ × 1コマの推論時間 ＋ これから解析し直すコマ（移動の時間も見込む）
-    const perFrame = perf.gapEma || (perf.msEma || 80) + 10;
-    const remainSec = (Math.max(0, perf.pending) * perFrame + Math.max(0, perf.fillLeft) * (perFrame + 60)) / 1000;
-    setFinishInfo({ pct, remainSec });
+    setFinishInfo({ pct });
   };
 
   // 数える区間の終わりまで流し終えた。抜けた所を解析し直し、残りのコマの結果がそろったら結果へ
@@ -535,7 +532,6 @@ const VideoEvaluation = () => {
     const endAt = (isFinite(video.duration) ? video.duration : 0) - SKIP_SEC;
     const jobs = planFill(endAt);
     perf.finishTotal = perf.sent + jobs.length;
-    perf.fillLeft = jobs.length;
     setFinishing(true);
     updateFinish(true);
     armFinishTimer();
@@ -749,7 +745,7 @@ const VideoEvaluation = () => {
     setProgress(100);
     setIsProcessing(false);
     setFinishing(false);
-    setFinishInfo({ pct: 0, remainSec: null });
+    setFinishInfo({ pct: 0 });
     const perf = perfRef.current;
     if (poseEngine === 'worker') {
       // ワーカー方式: 再生中の結果と、後から解析し直した所の結果を時刻順に並べて、最初から数え直す
@@ -793,16 +789,9 @@ const VideoEvaluation = () => {
     if (!isAnalyzingRef.current || msg.runId !== runIdRef.current) return;   // 古い回の結果
     const perf = perfRef.current;
     const video = videoRef.current;
-    const now = nowMs();
-    // 処理待ちがあるあいだの結果の間隔 = 実際に1コマ片付く速さ（推論以外の待ちも含む）
-    if (perf.lastResultAt && perf.pending > 1) {
-      const gap = now - perf.lastResultAt;
-      perf.gapEma = perf.gapEma ? 0.85 * perf.gapEma + 0.15 * gap : gap;
-    }
     perf.pending -= 1;
-    perf.lastResultAt = now;
+    perf.lastResultAt = nowMs();
     perf.lastProgressAt = perf.lastResultAt;
-    if (typeof msg.ms === 'number') perf.msEma = perf.msEma ? 0.8 * perf.msEma + 0.2 * msg.ms : msg.ms;
     perf.received += 1;
     if (perf.captureDone) updateFinish();
     if (msg.error) {
@@ -815,10 +804,11 @@ const VideoEvaluation = () => {
 
     if (msg.keep) perf.results.push({ t: msg.t, lms: msg.lms });   // 結果は最後に時刻順に並べて数え直す
     if (msg.seg === 0) {
-      // 再生中の表示（傾き・回数・骨格の線）。骨格の線は、解析が映像に追いついているときだけ重ねる
+      // 再生中の表示（傾き・回数・骨格の線）。AI の処理は映像より少し（多くの端末で 0.5 秒ほど）遅れるが、
+      // 圧迫中の体の動きは小さいので、1 秒以内の遅れなら線は体からほとんどずれない。それより遅れたら線は消す
       trackPose(msg.t, !!msg.lms);
       if (msg.lms) {
-        const inSync = !!video && !perf.captureDone && Math.abs(video.currentTime - msg.t) < 0.25;
+        const inSync = !!video && !perf.captureDone && Math.abs(video.currentTime - msg.t) < SKELETON_MAX_LAG_SEC;
         processFrame(msg.lms, msg.t, inSync);
       }
       if (!perf.captureDone) updateUi(msg.t);
@@ -1018,9 +1008,6 @@ const VideoEvaluation = () => {
                     <div style={{ fontSize: '0.78rem', fontWeight: 700, opacity: 0.85, lineHeight: 1.5 }}>
                       AIが残りの動きを確認しています
                     </div>
-                    <div style={{ fontSize: '0.78rem', fontWeight: 900, color: 'var(--secondary)', lineHeight: 1.5, minHeight: '1.5em' }}>
-                      {finishInfo.remainSec !== null && finishInfo.remainSec >= 1 ? `あと約 ${Math.ceil(finishInfo.remainSec)} 秒` : 'まもなく完了します'}
-                    </div>
                     <div style={{ fontSize: '0.68rem', fontWeight: 700, opacity: 0.65, marginTop: '2px' }}>終わると自動で結果画面に移ります</div>
                   </div>
                 </div>
@@ -1062,6 +1049,9 @@ const VideoEvaluation = () => {
         <div style={{ width: '100%', maxWidth: '800px', marginTop: '20px', background: 'white', padding: '16px', borderRadius: '16px', border: '2px solid #EEE', display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '12px' }}>
           <div style={{ fontSize: '0.8rem', fontWeight: 900 }}>現在の傾き: {debugData.tilt}°</div>
           <div style={{ fontSize: '0.8rem', fontWeight: 900 }}>圧迫回数: {debugData.compressions}回</div>
+          <p style={{ gridColumn: '1 / -1', margin: 0, fontSize: '0.7rem', color: '#777', fontWeight: 700, lineHeight: 1.6 }}>
+            ※解析中に表示している回数及び角度は暫定値であり、誤差を含む場合があります。解析終了後に全体を再集計し、確定した結果を結果画面に表示します。
+          </p>
           {/* 解析の方式（実機での確認用）。W = 通常の速さで解析 / M = 予備の方式（端末が遅いと再生を遅くする） */}
           {isModelLoaded && (
             <div style={{ gridColumn: '1 / -1', fontSize: '0.65rem', color: '#BBB', fontWeight: 700, textAlign: 'right' }}>
