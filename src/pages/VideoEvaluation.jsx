@@ -16,16 +16,19 @@ const SAMPLE_SEC     = 1 / 15; // 解析の間隔（動画の時間で）。30fp
 
 // ── 解析の流れ（両方式共通）────────────────────────────────────────────────────
 // 動画は通常の速さで流し、SAMPLE_SEC ごとにコマを AI へ渡す。
-//   'worker' … コマを小さく写し取ってワーカーへ送る。推論はワーカーが順番に処理するので、
-//              推論が遅くても映像は止まらず遅くもならない。
+//   'worker' … コマを小さく写し取ってワーカーへ送る。推論はワーカーが順番に処理する。
+//              推論が追いつかない端末（iPhone の一部など）では、処理待ちが一定までたまったら
+//              そこから先のコマは送らず、映像はそのまま流す。再生を終えたら、送らなかった所から
+//              続きを流し直して解析する（同じ流れのまま続けるので、AI の追跡が途切れない）。
 //   'main'   … 画面側でその場で推論する（ワーカーを使えない端末。iPhone の一部など）。
 //              再生中は休みながら推論して、骨格の線と暫定の回数を出すだけにする（結果には使わない）。
 //              再生を終えたら、「結果をまとめています」の裏で数える区間をもう一度流し直し、
 //              すべてのコマを順番に解析する（解析が間に合う速さで流す）。
 // どちらも、抜けたコマは再生を終えてから戻って解析し（仕上げ）、最後に時刻順に並べて数え直す。
 const CAPTURE_MAX_PX = 480;   // 写し取るコマの長辺（AI の入力は 256 程度なので十分。メモリを抑える）
-const MAX_BACKLOG    = 90;    // 処理待ちのコマがこれを超えたら（約6秒分）、メモリを守るため一時停止して待つ
-const RESUME_BACKLOG = 30;    // 一時停止したとき、処理待ちがここまで減ったら再生を再開する
+const PLAY_MAX_PENDING = 60;  // ワーカー方式の再生中: 処理待ちがこれだけたまったら（約4秒分）、そこから先のコマは送らない
+                              // （映像は止めない。続きは再生後に流し直して解析する。メモリも守れる）
+const REPLAY_MAX_PENDING = 3; // 流し直し中: 処理待ちがこれだけあれば送らずに待つ（取りこぼしが続けば流す速さを下げる）
 const FINISH_STUCK_MS = 15000; // これだけ AI の結果が返らなければ「AI が止まった」とみなして作り直す
 const SKELETON_MAX_LAG_SEC = 1.0;   // 骨格の線を重ねる、映像と解析の時刻のずれの上限
 const ERROR_STREAK_MAX = 5;   // 推論がこの回数続けて失敗したら「AI が止まった」とみなして作り直す
@@ -33,7 +36,7 @@ const FILL_MAX_FRAMES = 90;   // 再生中に取りこぼした所を、再生�
 const FILL_MAX_FRAMES_MAIN = 1800;  // 同じく画面側の方式の上限（2分ぶん）。この方式は再生中に抜けるのが普通なので広く取る
 const FILL_LEADIN     = 4;    // 解析し直す所の手前から何コマ前を助走として流すか（結果には使わない）
 const FILL_JOIN_SEC   = 1.0;  // 解析し直す所どうしがこれより近ければ、助走を入れずに続けて流す
-const RATE_STEPS     = [1, 0.75, 0.5, 0.35, 0.25];  // 画面側の方式で流し直すときの速さの段（細かく変えない）
+const RATE_STEPS     = [1, 0.75, 0.6, 0.5, 0.4, 0.33, 0.25, 0.2];  // 流し直すときの速さの段
 const MAIN_REST_RATIO = 0.5;  // 画面側の方式: 推論にかかった時間の半分は休む（画面の動きや操作が固まらないように）
 
 // ── 「この結果は参考値です」と添える基準 ─────────────────────────────────────────
@@ -75,11 +78,11 @@ const VideoEvaluation = () => {
   // 解析の進み具合の記録
   const newPerf = () => ({
     procEma: 0, lastDetectEnd: 0, lastMediaTime: -1, lastSeenTime: -1, frameSec: 1 / 30, lastUi: 0, lastFrameAt: 0, startAt: 0,
-    cap: null, capCtx: null, pending: 0, throttled: false, captureDone: false, fillDone: false, finishTimer: null, lastResultAt: 0, overlayCleared: false,
-    capturedTimes: [], results: [], seg: 0, filled: 0, lastProgressAt: 0, errStreak: 0, replaying: false,
+    cap: null, capCtx: null, pending: 0, captureDone: false, fillDone: false, finishTimer: null, lastResultAt: 0, overlayCleared: false,
+    capturedTimes: [], results: [], seg: 0, filled: 0, lastProgressAt: 0, errStreak: 0, replaying: false, replaySeg: 0, wideFill: false, cutFrom: null, dropped: 0,
     // 解析の進み具合: 送ったコマ（sent）と結果が返ったコマ（received）。仕上げ中は、解析し直す分も足した
     // 全体（finishTotal）に対する received の割合を出す（再生中の進捗から途切れずに続く）
-    sent: 0, received: 0, finishTotal: 0,
+    sent: 0, received: 0, finishTotal: 0, finishPct: 0,
   });
   const perfRef = useRef(newPerf());
 
@@ -149,9 +152,9 @@ const VideoEvaluation = () => {
     const onVisible = () => {
       const v = videoRef.current;
       const perf = perfRef.current;
-      // 再生を終えて仕上げ中のときや、処理待ちが多くて待っているときは再開しない
+      // 再生を終えて仕上げ中のとき（流し直し中を除く）は再開しない
       if (document.visibilityState === 'visible' && isAnalyzingRef.current && v && v.paused && !v.ended
-        && (!perf.captureDone || perf.replaying) && !perf.throttled) {
+        && (!perf.captureDone || perf.replaying)) {
         v.play().catch(() => {});
       }
     };
@@ -388,12 +391,13 @@ const VideoEvaluation = () => {
     const span = duration - SKIP_SEC - perf.startAt;
     setProgress(span > 0 ? Math.max(0, Math.min(100, ((mediaTime - perf.startAt) / span) * 100)) : 100);
     const s = statsRef.current;
-    setDebugData({ tilt: Math.round(s.tilt), compressions: s.compressions });
+    setDebugData({ tilt: Math.round(s.tilt), compressions: s.compressions, ms: Math.round(perf.procEma) });
   };
 
   // ── 再生中: 1コマを AI へ渡す ─────────────────────────────────────────────────
   // ワーカー方式はここで推論しない（重い処理をしない）ので、動画は通常の速さのまま止まらずに流れる。
   // 画面側の方式はここで推論するが、再生の速さは変えない（間に合わないコマは抜け、再生後に解析する）。
+  // どちらも映像は止めない（推論が追いつかない分は抜き、再生後に解析する）。
   const captureFrame = (mediaTime, runId) => {
     const video = videoRef.current;
     const perf = perfRef.current;
@@ -412,14 +416,14 @@ const VideoEvaluation = () => {
     perf.lastMediaTime = mediaTime;
     trackSample(mediaTime);
 
+    // ワーカー方式: 推論が追いつかず処理待ちがたまったら、ここから先は送らない（再生後に続きを解析する）。
+    // 途中を飛び飛びに抜くと、後で補った結果と追跡の流れが混ざって回数がずれるので、まとめて後に回す
     // 画面側の方式は、再生中の結果を表示だけに使う（休みながらで抜けが多いので、仕上げで流し直して数える）
-    if (sendFrame(video, runId, mediaTime, 0, !onMain) && !onMain) perf.capturedTimes.push(mediaTime);
-
-    // 処理待ちがたまりすぎたら（とても遅い端末）、メモリを守るため再生を止めて待つ
-    if (perf.pending > MAX_BACKLOG && !video.paused) {
-      perf.throttled = true;
-      video.pause();
+    if (!onMain && perf.cutFrom === null && perf.pending >= PLAY_MAX_PENDING) {
+      perf.cutFrom = perf.capturedTimes.length ? perf.capturedTimes[perf.capturedTimes.length - 1] : perf.startAt;
     }
+    if (!onMain && perf.cutFrom !== null) perf.dropped += 1;
+    else if (sendFrame(video, runId, mediaTime, 0, !onMain) && !onMain) perf.capturedTimes.push(mediaTime);
 
     const duration = isFinite(video.duration) ? video.duration : 0;
     if (duration > 0 && mediaTime >= duration - SKIP_SEC) endCapture();
@@ -512,7 +516,8 @@ const VideoEvaluation = () => {
   const planFill = (endAt) => {
     const perf = perfRef.current;
     const jobs = [];
-    let budget = poseEngine === 'worker' ? FILL_MAX_FRAMES : FILL_MAX_FRAMES_MAIN;
+    // 流し直したとき（画面側の方式・送るのをやめたワーカー方式）は、流し直せなかった場合も含めて上限を広く取る
+    let budget = perf.wideFill ? FILL_MAX_FRAMES_MAIN : FILL_MAX_FRAMES;
     let lastX = -Infinity;
     let seg = perf.seg;
     for (const [a, b] of findGaps(endAt)) {
@@ -545,20 +550,34 @@ const VideoEvaluation = () => {
     }
   };
 
-  // 画面側の方式の仕上げ: 数える区間をもう一度流し直し、すべてのコマを順番に解析する。
-  // 再生中の解析は休みながらなので抜けが多く、抜けを1コマずつ戻って解析すると AI の追跡が途切れて
-  // 回数やテンポがずれやすい。流し直せば、すべてのコマを続けて解析できる（以前の方式と同じ数え方）。
+  // 流し直しの仕上げ:
+  // 画面側の方式は、数える区間をもう一度流し直し、すべてのコマを順番に解析する。
+  // 抜けが多いときに抜けを1コマずつ戻って解析すると AI の追跡が途切れて回数やテンポがずれやすい。
+  // 流し直せば、すべてのコマを続けて解析できる。数えるのは流し直した結果（と、その後に補った所）だけにする。
+  // ワーカー方式で再生中に送るのをやめたときは、やめた所から続きだけを流す（cont）。
   // 速さは、再生中に測った推論の時間から、解析が間に合う段を選ぶ。取りこぼしが続けば一段下げる。
   // 流せなかったとき（低電力モードで再生を拒まれた等）は false を返す（抜けを1コマずつ解析して補う）。
-  const replayMain = async (video, runId, from, endAt) => {
+  // cont のときは同じ区切り（0）のまま続けるので、再生中の結果と一続きの流れとして数えられる
+  const replayAll = async (video, runId, from, endAt, cont = false) => {
     const perf = perfRef.current;
     const alive = () => isAnalyzingRef.current && runIdRef.current === runId;
-    perf.seg += 1;
-    const seg = perf.seg;
-    perf.capturedTimes = [];
-    await seekTo(video, from);
+    if (!cont) perf.seg += 1;
+    const seg = cont ? 0 : perf.seg;
+    await seekTo(video, cont ? from + SAMPLE_SEC * 0.5 : from);
     if (!alive()) return true;
-    const fit = perf.procEma > 0 ? (SAMPLE_SEC * 1000 * 0.65) / perf.procEma : 1;
+    // 続きのときは、再生中にためたコマの解析が進むのを待ってから流す（たまったままだと速さを下げすぎる）
+    while (cont && perf.pending > REPLAY_MAX_PENDING) {
+      await new Promise((r) => setTimeout(r, 50));
+      if (!alive()) return true;
+      // 最後に結果が返ってから長く経った（AI が止まった）。再生中から止まっていた分も数える
+      if (nowMs() - perf.lastProgressAt > FINISH_STUCK_MS && document.visibilityState === 'visible') {
+        engineFailed('仕上げ中に結果が返らない');
+        return true;
+      }
+    }
+    // 画面側の方式は推論で画面も止まるので余裕を多めに取る。ワーカー方式は推論の時間だけ見ればよい
+    const margin = poseEngine === 'worker' ? 0.9 : 0.65;
+    const fit = perf.procEma > 0 ? (SAMPLE_SEC * 1000 * margin) / perf.procEma : 1;
     let rateIdx = RATE_STEPS.findIndex((r) => r <= fit);
     if (rateIdx < 0) rateIdx = RATE_STEPS.length - 1;
     video.playbackRate = RATE_STEPS[rateIdx];
@@ -571,8 +590,12 @@ const VideoEvaluation = () => {
       video.playbackRate = 1;
       return false;
     }
+    if (!cont) {
+      perf.capturedTimes = [];
+      perf.replaySeg = seg;
+    }
     return new Promise((resolve) => {
-      let last = -Infinity;
+      let last = cont ? from : -Infinity;
       let lastFrameAt = nowMs();
       let skipTimes = [];
       let lastChange = nowMs();
@@ -592,8 +615,10 @@ const VideoEvaluation = () => {
         lastFrameAt = nowMs();
         const since = t - last;
         if (since >= SAMPLE_SEC - perf.frameSec * 0.5) {
-          // 予定より 3/4 コマ以上遅れた＝取りこぼした。1.5 秒以内に 2 回続いたら一段遅くする
-          if (isFinite(last) && since > SAMPLE_SEC + perf.frameSec * 0.75) {
+          // 取りこぼした（予定より 3/4 コマ以上遅れた、またはワーカーの処理待ちがたまっていて送れない）。
+          // 1.5 秒以内に 2 回続いたら一段遅くする
+          const busy = perf.pending >= REPLAY_MAX_PENDING;
+          if (busy || (isFinite(last) && since > SAMPLE_SEC + perf.frameSec * 0.75)) {
             const now = nowMs();
             skipTimes = skipTimes.filter((x) => now - x < 1500);
             skipTimes.push(now);
@@ -604,6 +629,7 @@ const VideoEvaluation = () => {
               lastChange = now;
             }
           }
+          if (busy) return t >= endAt || video.ended ? (done(), true) : false;   // 次のコマで送り直す
           last = t;
           if (sendFrame(video, runId, t, seg, true)) perf.capturedTimes.push(t);
           updateFinish();
@@ -644,8 +670,10 @@ const VideoEvaluation = () => {
     const now = nowMs();
     if (!force && now - perf.lastUi < UI_UPDATE_MS) return;
     perf.lastUi = now;
-    const pct = perf.finishTotal > 0 ? Math.min(100, (perf.received / perf.finishTotal) * 100) : 100;
-    setFinishInfo({ pct });
+    // 補う数が後から分かって全体が増えても、表示は戻さない
+    const raw = perf.finishTotal > 0 ? Math.min(100, (perf.received / perf.finishTotal) * 100) : 100;
+    perf.finishPct = Math.max(perf.finishPct, raw);
+    setFinishInfo({ pct: perf.finishPct });
   };
 
   // 数える区間の終わりまで流し終えた。抜けた所を解析し直し、残りのコマの結果がそろったら結果へ
@@ -662,16 +690,26 @@ const VideoEvaluation = () => {
     const endAt = (isFinite(video.duration) ? video.duration : 0) - SKIP_SEC;
     if (poseEngine !== 'worker') {
       // 画面側の方式: 流し直してすべてのコマを解析する。進み具合はここから数え直す
+      perf.wideFill = true;
       perf.received = 0;
       perf.finishTotal = Math.max(1, Math.round((endAt - perf.startAt) / SAMPLE_SEC) + 1);
       setFinishing(true);
       updateFinish(true);
       armFinishTimer();
-      await replayMain(video, runId, perf.startAt, endAt);
+      await replayAll(video, runId, perf.startAt, endAt);
+      if (!isAnalyzingRef.current || runIdRef.current !== runId) return;
+    } else if (perf.cutFrom !== null && perf.cutFrom < endAt - SAMPLE_SEC) {
+      // ワーカー方式で再生中に送るのをやめていた: その所から続きを流し直して解析する
+      perf.wideFill = true;
+      perf.finishTotal = perf.received + perf.pending + Math.max(1, Math.round((endAt - perf.cutFrom) / SAMPLE_SEC));
+      setFinishing(true);
+      updateFinish(true);
+      armFinishTimer();
+      await replayAll(video, runId, perf.cutFrom, endAt, true);
       if (!isAnalyzingRef.current || runIdRef.current !== runId) return;
     }
     const jobs = planFill(endAt);
-    perf.finishTotal = (poseEngine === 'worker' ? perf.sent : perf.received) + jobs.length;
+    perf.finishTotal = perf.received + perf.pending + jobs.length;
     setFinishing(true);
     updateFinish(true);
     armFinishTimer();
@@ -813,8 +851,10 @@ const VideoEvaluation = () => {
     setFinishInfo({ pct: 0 });
     const perf = perfRef.current;
     // 再生中の結果と、後から解析し直した所の結果を時刻順に並べて、最初から数え直す
+    // （流し直したときは、流し直した結果とその後に補った所だけを使う。追跡の続いた結果どうしで数える）
     statsRef.current = newStats();
-    for (const r of [...perf.results].sort((x, y) => x.t - y.t)) {
+    const used = perf.replaySeg ? perf.results.filter((r) => r.seg >= perf.replaySeg) : perf.results;
+    for (const r of [...used].sort((x, y) => x.t - y.t)) {
       trackSample(r.t);
       trackPose(r.t, !!r.lms);
       if (r.lms) processFrame(r.lms, r.t, false);
@@ -843,7 +883,7 @@ const VideoEvaluation = () => {
       isTiltOk: medianTilt <= 20
     };
     const quality = assessQuality(s, medianBpm, video);
-    if (typeof window !== 'undefined') window.__veLast = { scoreData, quality, engine: poseEngine };   // 確認用
+    if (typeof window !== 'undefined') window.__veLast = { scoreData, quality, engine: poseEngine, dropped: perf.dropped, cutFrom: perf.cutFrom, replayed: !!perf.replaySeg, procMs: Math.round(perf.procEma) };   // 確認用
     navigate('/result', { state: { mode: 'video_eval', scoreData, quality, bpm: medianBpm, isFinished: true } });
   };
 
@@ -865,7 +905,9 @@ const VideoEvaluation = () => {
       perf.errStreak = 0;
     }
 
-    if (msg.keep) perf.results.push({ t: msg.t, lms: msg.lms });   // 結果は最後に時刻順に並べて数え直す
+    // ワーカーの推論にかかった時間（流し直す速さを決めるのに使う）
+    if (poseEngine === 'worker' && msg.ms > 0) perf.procEma = perf.procEma ? 0.8 * perf.procEma + 0.2 * msg.ms : msg.ms;
+    if (msg.keep) perf.results.push({ t: msg.t, lms: msg.lms, seg: msg.seg });   // 結果は最後に時刻順に並べて数え直す
     if (msg.seg === 0) {
       // 再生中の表示（傾き・回数・骨格の線）。AI の処理は映像より少し（多くの端末で 0.5 秒ほど）遅れるが、
       // 圧迫中の体の動きは小さいので、1 秒以内の遅れなら線は体からほとんどずれない。それより遅れたら線は消す
@@ -879,13 +921,11 @@ const VideoEvaluation = () => {
       if (!perf.captureDone) updateUi(msg.t);
     }
 
-    if (perf.throttled && perf.pending <= RESUME_BACKLOG && video) {
-      perf.throttled = false;
-      video.play().catch(() => {});
-    }
     if (perf.captureDone && perf.fillDone) {
       if (perf.pending <= 0) finalizeAnalysis();
       else armFinishTimer();
+    } else if (perf.captureDone) {
+      armFinishTimer();   // 仕上げ中に結果が届いている＝AI は動いている（ためたコマの解析を待つ間など）
     }
   };
   const onWorkerResultRef = useRef(null);
@@ -1123,10 +1163,10 @@ const VideoEvaluation = () => {
             ※解析中に表示している回数及び角度は暫定値であり、誤差を含む場合があります。解析終了後に全体を再集計し、確定した結果を結果画面に表示します。
           </p>
           {/* 解析の方式（実機での確認用）。W = ワーカーで解析 / M = 画面側で解析（ワーカーを使えない端末）。
-              M のときは、ワーカーを使えなかった理由も出す */}
+              解析中は 1コマの推論にかかった時間（ms）も出す。M のときは、ワーカーを使えなかった理由も出す */}
           {isModelLoaded && (
             <div style={{ gridColumn: '1 / -1', fontSize: '0.65rem', color: '#BBB', fontWeight: 700, textAlign: 'right', wordBreak: 'break-all' }}>
-              AI: {poseEngine === 'worker' ? 'W' : 'M'}・{poseDelegate || '-'}
+              AI: {poseEngine === 'worker' ? 'W' : 'M'}・{poseDelegate || '-'}{debugData.ms > 0 ? `・${debugData.ms}ms` : ''}
               {poseEngine !== 'worker' && workerFailReason ? `（${String(workerFailReason).slice(0, 80)}）` : ''}
             </div>
           )}

@@ -23,6 +23,7 @@ let curKey = '';        // 回（runId）と区切り（seg）。変わったら
 let runBase = 0;
 let queue = [];          // 届いたコマ（古い回のコマは捨てられるよう、自前の順番待ちにする）
 let pumping = false;
+let slowMs = 0;          // 確認用: 1コマごとにわざと遅らせる時間（遅い端末をまねる。通常は 0）
 
 const create = async (vision, d) => PoseLandmarker.createFromOptions(vision, {
   ...POSE_OPTIONS,
@@ -79,6 +80,7 @@ const pump = () => {
     lastTs = ts;
     const r = landmarker.detectForVideo(bitmap, ts);
     if (r.landmarks && r.landmarks.length > 0) lms = pick(r.landmarks[0]);
+    if (slowMs > 0) { const until = performance.now() + slowMs; while (performance.now() < until) { /* 待つ */ } }
   } catch (e) {
     error = String(e?.message || e);
   } finally {
@@ -92,6 +94,7 @@ const pump = () => {
 self.onmessage = async (e) => {
   const msg = e.data;
   if (msg.type === 'init') {
+    slowMs = Math.max(0, Math.min(1000, Number(msg.slowMs) || 0));
     try {
       await init();
       self.postMessage({ type: 'ready', delegate });

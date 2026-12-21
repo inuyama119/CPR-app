@@ -113,7 +113,7 @@ const initWorker = () => new Promise((resolve) => {
     else if (e.data?.type === 'error') finish(false, e.data.message);
   };
   w.onerror = (e) => { e.preventDefault?.(); finish(false, e.message || 'worker error'); };
-  w.postMessage({ type: 'init' });
+  w.postMessage({ type: 'init', slowMs: debugSlowMs() });
 });
 
 // ── 'main' 用: 画面側で AI を作る ────────────────────────────────────────────
@@ -148,6 +148,11 @@ const initMain = async () => {
 // 確認用: URL に ?engine=main を付けると、ワーカーを使わない方式で動かす
 const forcedEngine = () => {
   try { return new URLSearchParams(window.location.search).get('engine'); } catch { return null; }
+};
+
+// 確認用: URL に ?slowms=100 を付けると、ワーカーの推論を 1コマごとに 100ms 遅らせる（遅い端末をまねる）
+const debugSlowMs = () => {
+  try { return Number(new URLSearchParams(window.location.search).get('slowms')) || 0; } catch { return 0; }
 };
 
 // 読み込みに成功したら true。
