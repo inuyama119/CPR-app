@@ -87,6 +87,10 @@ export function analyzeRhythm(samples, t0, t1) {
   }
   if (best < 0) return { ok: false, reason: 'no-peak', amp, periodicity: max / ac0 };
   const periodicity = vals[best][1] / ac0;
+  // 選んだ周期の半分でもよく重なるなら、本当の周期はもっと短い（探す範囲より速い）。
+  // そのまま使うとテンポを半分に取り違えるので判断しない。正しい周期なら半分のずれでは逆向きに重なり負になる
+  const half = Math.round(vals[best][0] / 2);
+  if (half >= 2 && ac(half) > 0.5 * vals[best][1]) return { ok: false, reason: 'too-fast', amp, periodicity };
   let L = vals[best][0];
   const [a, b, c] = [vals[best - 1][1], vals[best][1], vals[best + 1][1]];
   const d = a - 2 * b + c;

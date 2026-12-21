@@ -13,6 +13,17 @@ const SKIP_SEC       = 3;     // 動画の最初と最後の 3 秒は数えな�
 const WARMUP_SEC     = 1.0;   // 数え始める 1 秒前から解析する。手首の動きのならし（平滑化）を、
                                // 数える区間に入る前に済ませるため
 const MIN_COMPRESSIONS = 5;   // これ未満しか圧迫を検出できなければ「計測できなかった」として扱う
+// 回数・テンポの数え方（結果画面に出す値）
+//   'period' … 数える区間全体の上下の動きの周期から出す（見落としてもテンポが半分にならない）
+//   'legacy' … 手首の上下の向きが変わった瞬間を 1 コマずつ数える（2026年12月までの方法）
+// 元に戻すときは、ここを 'legacy' にしてデプロイする（版ごとに選べる）。
+// 確認用: URL に ?rhythm=old を付けると、デプロイし直さなくてもその場で 'legacy' になる
+//   例 https://inuyama119.github.io/CPR-app/?rhythm=old
+const RHYTHM_METHOD = IS_SYMPOSIUM ? 'period' : 'period';
+const isPeriodRhythm = () => {
+  try { if (new URLSearchParams(window.location.search).get('rhythm') === 'old') return false; } catch { /* 読めなければ設定どおり */ }
+  return RHYTHM_METHOD === 'period';
+};
 const SAMPLE_SEC     = 1 / 15; // 解析の間隔（動画の時間で）。30fps 動画なら 1コマおき
                                // 6本の測定用動画で、全コマ解析とほぼ同じ回数・テンポになることを確認済み
 
@@ -862,11 +873,10 @@ const VideoEvaluation = () => {
       if (r.lms) processFrame(r.lms, r.t, false);
     }
     const s = statsRef.current;
-    // 市民向けの版: 回数とテンポは、数える区間全体の上下の動きの周期から出し直す（見落としでテンポが半分に出るのを防ぐ）。
+    // 回数とテンポは、数える区間全体の上下の動きの周期から出し直す（見落としでテンポが半分に出るのを防ぐ）。
     // 繰り返しの動きがはっきりしないとき（動いていない・動きが小さい・リズムが大きく乱れる）は、上で数えた結果をそのまま使う。
-    // シンポジウム版は今までの数え方のまま。
     let rhythm = null;
-    if (!IS_SYMPOSIUM && video && isFinite(video.duration)) {
+    if (isPeriodRhythm() && video && isFinite(video.duration)) {
       rhythm = analyzeRhythm(used, SKIP_SEC, video.duration - SKIP_SEC);
       if (rhythm.ok) {
         s.compressions = rhythm.count;
