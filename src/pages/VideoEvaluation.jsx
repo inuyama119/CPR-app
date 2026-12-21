@@ -2,6 +2,8 @@ import { useState, useRef, useEffect } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { Camera, ArrowLeft, AlertCircle, Loader2, Activity, User2, Clock, RotateCcw } from 'lucide-react';
 import { AnimatePresence, motion } from 'framer-motion';
+import { analyzeRhythm } from '../lib/videoRhythm.js';
+import { IS_SYMPOSIUM } from '../edition.js';
 import { globalPoseLandmarker, poseEngine, poseDelegate, workerFailReason, isAIReady, preloadAIModel, nextDetectTs, nowMs, nextRunId, setPoseWorkerListener, postToPoseWorker, restartPoseEngine } from '../lib/poseModel.js';
 
 // ── 解析の設定 ────────────────────────────────────────────────────────────────
@@ -860,6 +862,18 @@ const VideoEvaluation = () => {
       if (r.lms) processFrame(r.lms, r.t, false);
     }
     const s = statsRef.current;
+    // 市民向けの版: 回数とテンポは、数える区間全体の上下の動きの周期から出し直す（見落としでテンポが半分に出るのを防ぐ）。
+    // 繰り返しの動きがはっきりしないとき（動いていない・動きが小さい・リズムが大きく乱れる）は、上で数えた結果をそのまま使う。
+    // シンポジウム版は今までの数え方のまま。
+    let rhythm = null;
+    if (!IS_SYMPOSIUM && video && isFinite(video.duration)) {
+      rhythm = analyzeRhythm(used, SKIP_SEC, video.duration - SKIP_SEC);
+      if (rhythm.ok) {
+        s.compressions = rhythm.count;
+        s.bpmValues = [rhythm.bpm];
+        // 腕の傾きは今までどおり（手首の動きの向きが変わった瞬間で測った値）を使う
+      }
+    }
     // 判定は画面に出す数字（四捨五入後）で行う。丸める前で判定すると
     // 「100回/分」と表示しているのに 99.6 で NG になる、といった食い違いが起きる。
     const medianBpm = Math.round(getMedian(s.bpmValues));
@@ -883,7 +897,7 @@ const VideoEvaluation = () => {
       isTiltOk: medianTilt <= 20
     };
     const quality = assessQuality(s, medianBpm, video);
-    if (typeof window !== 'undefined') window.__veLast = { scoreData, quality, engine: poseEngine, dropped: perf.dropped, cutFrom: perf.cutFrom, replayed: !!perf.replaySeg, procMs: Math.round(perf.procEma) };   // 確認用
+    if (typeof window !== 'undefined') window.__veLast = { scoreData, quality, rhythm: rhythm && { ok: rhythm.ok, reason: rhythm.reason, count: rhythm.count, bpm: rhythm.bpm, missed: rhythm.missed, amp: rhythm.amp, periodicity: rhythm.periodicity }, engine: poseEngine, dropped: perf.dropped, cutFrom: perf.cutFrom, replayed: !!perf.replaySeg, procMs: Math.round(perf.procEma) };   // 確認用
     navigate('/result', { state: { mode: 'video_eval', scoreData, quality, bpm: medianBpm, isFinished: true } });
   };
 
