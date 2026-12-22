@@ -11,8 +11,12 @@
  *  4. 自己相関（ずらして重ねたときの似かた）が強いずらし幅＝1回の周期 → テンポ
  *  5. 周期の 6 割より近い山はまとめて、押し込みの底の山を数える → 回数
  *
+ * 手首と肩の平均で繰り返しがはっきりしないとき（手首の読み取りが乱れる等）は、肩だけ、手首だけでも試す。
+ *
  * 繰り返しの動きがはっきりしないとき（動いていない・動きが小さい・リズムが乱れている）は ok=false を返す。
- * そのときは呼び出し側で今までの数え方の結果を使う。
+ * そのときは呼び出し側で今までの数え方の結果を使い、「参考値です」と添える。
+ * 動きの大きさの基準は、繰り返しがとても規則正しいときだけ緩める（小さく押している人を数えるため）。
+ * 静止している人の細かいぶれ・うなずき程度の動きは、規則正しさが低い／動きが小さすぎるので数えない。
  */
 export const RHYTHM_FS = 15;               // 並べ直す間隔（1秒あたりの点の数）
 const BPM_MIN = 70, BPM_MAX = 180;         // 探すテンポの範囲
@@ -20,6 +24,8 @@ const MIN_WINDOW_SEC = 4;                  // 数える区間がこれより短�
 const MIN_COVERAGE = 0.7;                  // 区間のうち骨格を見つけられたコマの割合がこれ未満なら判断しない
 export const AMP_MIN = 0.02;               // 動きの大きさ（腕の長さに対する上下の揺れの標準偏差）の下限
 export const PERIODICITY_MIN = 0.4;        // 周期の強さ（そのずらし幅での自己相関 ÷ ずらさないとき）の下限
+export const AMP_MIN_REGULAR = 0.014;      // 繰り返しがとても規則正しいとき（PERIODICITY_REGULAR 以上）は、動きがここまで小さくても数える
+export const PERIODICITY_REGULAR = 0.7;    // （うなずき程度の動きは約 0.008〜0.011 なので数えない）
 
 const median = (a) => {
   if (!a.length) return 0;
@@ -35,6 +41,20 @@ const median = (a) => {
  * @returns {{ok:boolean, reason?:string, bpm?:number, count?:number, peakTimes?:number[], amp?:number, periodicity?:number}}
  */
 export function analyzeRhythm(samples, t0, t1) {
+  // 使う動き: 手首と肩の平均 → 肩だけ → 手首だけ の順に試し、最初に数えられたものを使う。
+  // 数えられなかったときは、最初（手首と肩の平均）の結果と理由を返す
+  let first = null;
+  for (const mode of ['ws', 's', 'w']) {
+    const r = analyzeOne(samples, t0, t1, mode);
+    if (r.ok) return { ...r, signal: mode };
+    if (!first) first = r;
+    if (['short', 'coverage', 'arm', 'too-fast'].includes(r.reason)) break;   // 速すぎる動きは別の動きで試すとテンポを半分に取り違えるので打ち切る
+  }
+  return first;
+}
+
+// mode: 'ws' 手首と肩の平均 / 's' 肩だけ / 'w' 手首だけ
+function analyzeOne(samples, t0, t1, mode) {
   if (!(t1 - t0 >= MIN_WINDOW_SEC)) return { ok: false, reason: 'short' };
   const inWin = samples.filter((r) => r.t >= t0 && r.t <= t1);
   const seen = inWin.filter((r) => r.lms);
@@ -48,7 +68,8 @@ export function analyzeRhythm(samples, t0, t1) {
   const si = left ? 11 : 12, wi = left ? 15 : 16;
   const arm = median(rows.map((r) => Math.hypot(r.lms[wi].x - r.lms[si].x, r.lms[wi].y - r.lms[si].y)));
   if (!(arm > 0.01)) return { ok: false, reason: 'arm' };
-  const pts = rows.map((r) => ({ t: r.t, y: (r.lms[wi].y + r.lms[si].y) / 2 / arm }));
+  const pick = mode === 's' ? (r) => r.lms[si].y : mode === 'w' ? (r) => r.lms[wi].y : (r) => (r.lms[wi].y + r.lms[si].y) / 2;
+  const pts = rows.map((r) => ({ t: r.t, y: pick(r) / arm }));
 
   const n = Math.floor((t1 - t0) * RHYTHM_FS) + 1;
   const y = new Float64Array(n);
@@ -97,7 +118,8 @@ export function analyzeRhythm(samples, t0, t1) {
   if (d !== 0) L += 0.5 * (a - c) / d;   // 放物線で山の位置を細かく
   const bpm = 60 * RHYTHM_FS / L;
 
-  if (amp < AMP_MIN) return { ok: false, reason: 'small', bpm, amp, periodicity };
+  const regular = periodicity >= PERIODICITY_REGULAR;
+  if (amp < (regular ? AMP_MIN_REGULAR : AMP_MIN)) return { ok: false, reason: 'small', bpm, amp, periodicity };
   if (periodicity < PERIODICITY_MIN) return { ok: false, reason: 'irregular', bpm, amp, periodicity };
 
   // 押し込みの底＝画面の下（y が大きい）。周期の 6 割より近い山は 1 つにまとめ、高さは動きの大きさに合わせる

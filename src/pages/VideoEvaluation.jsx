@@ -831,6 +831,7 @@ const VideoEvaluation = () => {
   //   gap   … 解析が抜けた（端末が混み合った等）
   //   pose  … 体の位置を見つけられないコマが多い（体が画面から外れた・暗い・遠い）
   //   count … 回数がテンポと時間から見込まれる回数より少ない（圧迫の見落とし・途中で止めた）
+  //   rhythm… 動きの周期をはっきり読み取れず、今までの数え方で出した（finalizeAnalysis で足す）
   const assessQuality = (s, medianBpm, video) => {
     const dur = video && isFinite(video.duration) ? video.duration : 0;
     const winSec = dur - SKIP_SEC * 2;
@@ -874,7 +875,8 @@ const VideoEvaluation = () => {
     }
     const s = statsRef.current;
     // 回数とテンポは、数える区間全体の上下の動きの周期から出し直す（見落としでテンポが半分に出るのを防ぐ）。
-    // 繰り返しの動きがはっきりしないとき（動いていない・動きが小さい・リズムが大きく乱れる）は、上で数えた結果をそのまま使う。
+    // 繰り返しの動きがはっきりしないとき（動いていない・動きが小さい・リズムが大きく乱れる）は、上で数えた結果を使い、
+    // 「参考値です」と添える（今までの数え方は、粗い映像の細かいぶれを圧迫と数えることがあるため）。
     let rhythm = null;
     if (isPeriodRhythm() && video && isFinite(video.duration)) {
       rhythm = analyzeRhythm(used, SKIP_SEC, video.duration - SKIP_SEC);
@@ -907,7 +909,8 @@ const VideoEvaluation = () => {
       isTiltOk: medianTilt <= 20
     };
     const quality = assessQuality(s, medianBpm, video);
-    if (typeof window !== 'undefined') window.__veLast = { scoreData, quality, rhythm: rhythm && { ok: rhythm.ok, reason: rhythm.reason, count: rhythm.count, bpm: rhythm.bpm, missed: rhythm.missed, amp: rhythm.amp, periodicity: rhythm.periodicity }, engine: poseEngine, dropped: perf.dropped, cutFrom: perf.cutFrom, replayed: !!perf.replaySeg, procMs: Math.round(perf.procEma) };   // 確認用
+    if (rhythm && !rhythm.ok && !quality.warnings.includes('rhythm')) quality.warnings.push('rhythm');
+    if (typeof window !== 'undefined') window.__veLast = { scoreData, quality, rhythm: rhythm && { ok: rhythm.ok, reason: rhythm.reason, signal: rhythm.signal, count: rhythm.count, bpm: rhythm.bpm, missed: rhythm.missed, amp: rhythm.amp, periodicity: rhythm.periodicity }, engine: poseEngine, dropped: perf.dropped, cutFrom: perf.cutFrom, replayed: !!perf.replaySeg, procMs: Math.round(perf.procEma) };   // 確認用
     navigate('/result', { state: { mode: 'video_eval', scoreData, quality, bpm: medianBpm, isFinished: true } });
   };
 
