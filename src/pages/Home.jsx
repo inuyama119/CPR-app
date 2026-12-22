@@ -94,15 +94,6 @@ const Home = () => {
         </div>
       </motion.div>
 
-      <motion.div 
-        initial={{ opacity: 0 }}
-        animate={{ opacity: 1 }}
-        transition={{ delay: 0.5 }}
-      >
-        <p style={{ color: 'var(--text-gray)', opacity: 0.8, fontSize: '0.9rem', fontWeight: 'bold' }}>
-          JRCガイドライン 2020 準拠
-        </p>
-      </motion.div>
     </div>
   );
 };

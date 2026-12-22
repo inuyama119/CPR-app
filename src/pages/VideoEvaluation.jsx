@@ -8,6 +8,7 @@ import { globalPoseLandmarker, poseEngine, poseDelegate, workerFailReason, isAIR
 
 // ── 解析の設定 ────────────────────────────────────────────────────────────────
 const UI_UPDATE_MS   = 250;   // 進捗・傾き・回数の画面更新は 1 秒に 4 回まで
+const LIVE_RHYTHM_MS = 1000;  // 解析中の回数を、動きの周期から出し直す間隔
 const OVERLAY_MAX_PX = 720;   // 骨格を描く透明キャンバスの長辺の上限（4K 動画でも表示には十分）
 const SKIP_SEC       = 3;     // 動画の最初と最後の 3 秒は数えない（構え・片付け）
 const WARMUP_SEC     = 1.0;   // 数え始める 1 秒前から解析する。手首の動きのならし（平滑化）を、
@@ -96,6 +97,8 @@ const VideoEvaluation = () => {
     // 解析の進み具合: 送ったコマ（sent）と結果が返ったコマ（received）。仕上げ中は、解析し直す分も足した
     // 全体（finishTotal）に対する received の割合を出す（再生中の進捗から途切れずに続く）
     sent: 0, received: 0, finishTotal: 0, finishPct: 0,
+    // 解析中の回数の表示用: 再生中に返ってきた結果（両方式とも。結果の集計には使わない）と、最後に出した回数
+    liveResults: [], liveAt: 0, liveCount: null,
   });
   const perfRef = useRef(newPerf());
 
@@ -404,7 +407,28 @@ const VideoEvaluation = () => {
     const span = duration - SKIP_SEC - perf.startAt;
     setProgress(span > 0 ? Math.max(0, Math.min(100, ((mediaTime - perf.startAt) / span) * 100)) : 100);
     const s = statsRef.current;
-    setDebugData({ tilt: Math.round(s.tilt), compressions: s.compressions, ms: Math.round(perf.procEma) });
+    setDebugData({ tilt: Math.round(s.tilt), compressions: liveCompressions(mediaTime), ms: Math.round(perf.procEma) });
+  };
+
+  // 解析中に出す回数。結果画面と同じく、それまでの動きの周期から数える（1 秒ごとに出し直す）。
+  // 周期を見つけるには数える区間が 4 秒要るので、それまでは null（「計測中」と出す）。
+  // 繰り返しがはっきりしない間は、1コマずつ数えた回数を出す。数える区間は延びる一方なので、出す回数は減らさない
+  const liveCompressions = (mediaTime) => {
+    const perf = perfRef.current;
+    const s = statsRef.current;
+    if (!isPeriodRhythm()) return s.compressions;
+    const now = nowMs();
+    if (perf.liveAt && now - perf.liveAt < LIVE_RHYTHM_MS) return perf.liveCount;
+    perf.liveAt = now;
+    const video = videoRef.current;
+    const end = video && isFinite(video.duration) ? Math.min(mediaTime, video.duration - SKIP_SEC) : mediaTime;
+    let count = null;
+    if (end - SKIP_SEC >= 4) {
+      const r = analyzeRhythm(perf.liveResults, SKIP_SEC, end);
+      count = r.ok ? r.count : s.compressions;
+    }
+    if (count !== null) perf.liveCount = Math.max(perf.liveCount ?? 0, count);
+    return perf.liveCount;
   };
 
   // ── 再生中: 1コマを AI へ渡す ─────────────────────────────────────────────────
@@ -939,6 +963,7 @@ const VideoEvaluation = () => {
       // 再生中の表示（傾き・回数・骨格の線）。AI の処理は映像より少し（多くの端末で 0.5 秒ほど）遅れるが、
       // 圧迫中の体の動きは小さいので、1 秒以内の遅れなら線は体からほとんどずれない。それより遅れたら線は消す
       trackPose(msg.t, !!msg.lms);
+      perf.liveResults.push({ t: msg.t, lms: msg.lms || null });
       if (msg.lms) {
         const inSync = !!video && !perf.captureDone && Math.abs(video.currentTime - msg.t) < SKELETON_MAX_LAG_SEC;
         processFrame(msg.lms, msg.t, inSync);
@@ -1185,7 +1210,7 @@ const VideoEvaluation = () => {
 
         <div style={{ width: '100%', maxWidth: '800px', marginTop: '20px', background: 'white', padding: '16px', borderRadius: '16px', border: '2px solid #EEE', display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '12px' }}>
           <div style={{ fontSize: '0.8rem', fontWeight: 900 }}>現在の傾き: {debugData.tilt}°</div>
-          <div style={{ fontSize: '0.8rem', fontWeight: 900 }}>圧迫回数: {debugData.compressions}回</div>
+          <div style={{ fontSize: '0.8rem', fontWeight: 900 }}>圧迫回数: {debugData.compressions === null ? '計測中' : `${debugData.compressions}回`}</div>
           <p style={{ gridColumn: '1 / -1', margin: 0, fontSize: '0.7rem', color: '#777', fontWeight: 700, lineHeight: 1.6 }}>
             ※解析中に表示している回数及び角度は暫定値であり、誤差を含む場合があります。解析終了後に全体を再集計し、確定した結果を結果画面に表示します。
           </p>
