@@ -13,6 +13,7 @@ const OVERLAY_MAX_PX = 720;   // 骨格を描く透明キャンバスの長辺�
 const SKIP_SEC       = 3;     // 動画の最初と最後の 3 秒は数えない（構え・片付け）
 const WARMUP_SEC     = 1.0;   // 数え始める 1 秒前から解析する。手首の動きのならし（平滑化）を、
                                // 数える区間に入る前に済ませるため
+const MIN_TILT_RATIO = 0.5;  // 腕の傾きを測れた回が、数えた回数のこの割合に満たなければ、区間全体の傾きの中央の値を使う
 const MIN_COMPRESSIONS = 5;   // これ未満しか圧迫を検出できなければ「計測できなかった」として扱う
 // 回数・テンポの数え方（結果画面に出す値）
 //   'period' … 数える区間全体の上下の動きの周期から出す（見落としてもテンポが半分にならない）
@@ -81,7 +82,7 @@ const VideoEvaluation = () => {
   const [finishInfo, setFinishInfo] = useState({ pct: 0 });   // 仕上げ中の進み具合
 
   const newStats = () => ({
-    tiltValues: [], bpmValues: [], lastY: -1, prevDiff: null, prevTime: null,
+    tiltValues: [], allTilts: [], bpmValues: [], lastY: -1, prevDiff: null, prevTime: null,
     isMovingDown: false, lastCompTime: null, compressions: 0, tilt: 0,
     // 結果の確かさを測るための記録（数える区間だけ）
     q: { samples: 0, detected: 0, prevT: null, firstT: null, maxGap: 0, maxGapAt: null, missing: 0 },
@@ -815,12 +816,15 @@ const VideoEvaluation = () => {
     stats.prevDiff = diff;
     stats.prevTime = videoTime;
 
-    const dx = wrist.x - shoulder.x;
-    const dy = wrist.y - shoulder.y;
+    // 座標は幅・高さそれぞれに対する割合なので、画素の長さに戻してから角度を出す
+    // （戻さないと、縦長の動画では実際より大きく、横長の動画では小さく出る）
+    const dx = (wrist.x - shoulder.x) * video.videoWidth;
+    const dy = (wrist.y - shoulder.y) * video.videoHeight;
     const currentTilt = Math.abs(Math.atan2(dx, dy) * 180 / Math.PI);
     stats.tilt = currentTilt;
 
     if (videoTime < SKIP_SEC || videoTime > video.duration - SKIP_SEC) return;
+    stats.allTilts.push(currentTilt);
 
     if (diff > 0.003) {
       stats.isMovingDown = true;
@@ -907,7 +911,9 @@ const VideoEvaluation = () => {
       if (rhythm.ok) {
         s.compressions = rhythm.count;
         s.bpmValues = [rhythm.bpm];
-        // 腕の傾きは今までどおり（手首の動きの向きが変わった瞬間で測った値）を使う
+        // 腕の傾きは、手首の動きの向きが変わった瞬間で測った値を使う。人が小さく写っていると、その瞬間を
+        // とらえられず傾きを測れない（0° と扱われて合格になってしまう）ので、足りなければ区間全体の傾きを使う
+        if (s.tiltValues.length < rhythm.count * MIN_TILT_RATIO) s.tiltValues = s.allTilts;
       }
     }
     // 判定は画面に出す数字（四捨五入後）で行う。丸める前で判定すると

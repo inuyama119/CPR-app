@@ -7,7 +7,8 @@ import confetti from 'canvas-confetti';
 const Result = () => {
   const location = useLocation();
   const navigate = useNavigate();
-  const { scoreData, isFinished, isAborted, quality } = location.state || {
+  const hasResult = !!location.state?.scoreData;   // 評価をせずにこの画面を直接開いたときは false
+  const { scoreData, isFinished, isAborted, quality } = hasResult ? location.state : {
     scoreData: { compressions: 0, isBpmOk: false, isTiltOk: false, medianBpm: 0, medianTilt: 0 },
     isFinished: false,
     isAborted: false
@@ -96,7 +97,13 @@ const Result = () => {
         </header>
 
         <AnimatePresence mode="wait">
-          {isAborted ? (
+          {!hasResult ? (
+            <div key="empty" style={{ background: 'white', padding: '40px 24px', borderRadius: '32px', textAlign: 'center', marginBottom: '24px', boxShadow: 'var(--shadow-md)', border: '4px solid var(--secondary)' }}>
+              <Info size={64} color="var(--secondary)" style={{ margin: '0 auto 20px' }} />
+              <h2 style={{ fontSize: '1.4rem', fontWeight: 900, color: 'var(--text-dark)', marginBottom: '12px' }}>まだ結果がありません</h2>
+              <p style={{ fontSize: '0.95rem', color: 'var(--text-gray)', fontWeight: 'bold', lineHeight: 1.6 }}>ビデオで評価すると、ここに結果が表示されます。</p>
+            </div>
+          ) : isAborted ? (
             <motion.div
               key="aborted"
               initial={{ scale: 0.9, opacity: 0 }}
@@ -182,7 +189,7 @@ const Result = () => {
 
         <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
           <button className="btn-pop" style={{ width: '100%' }} onClick={() => navigate('/video-eval')}>
-            <RotateCcw size={20} /> もう一度解析する
+            <RotateCcw size={20} /> {hasResult ? 'もう一度解析する' : 'ビデオで評価する'}
           </button>
           <button className="btn-pop secondary" style={{ width: '100%' }} onClick={() => navigate('/')}>
             <Home size={20} /> ホームに戻る

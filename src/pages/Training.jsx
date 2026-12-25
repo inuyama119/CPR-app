@@ -45,6 +45,7 @@ const SAMPLE_KEEP_MS = 6000;
 const UI_UPDATE_MS   = 250;
 const MAX_INTERVALS  = 8;
 const WARMUP_MS      = 1500;
+const STALE_MS       = 2500;             // これだけ拍をとらえられなければ、手を止めたとみなしてテンポの表示を消す
 // 待機中の映り方チェック: 直近 3 秒に上下の動きを 2 回とらえたら「動きが見えています」
 // （練習中と同じ測り方で見るので、ここで OK ならそのまま測れる。止めても 3 秒は OK のまま）
 const PREVIEW_WINDOW_MS = 3000;
@@ -125,6 +126,7 @@ const Training = () => {
   const samplesRef        = useRef([]);     // 直近 6 秒のサンプル
   const intervalsRef      = useRef([]);     // 直近 8 拍の間隔 (ms)
   const beatCountRef      = useRef(0);
+  const lastBeatAtRef     = useRef(0);      // 最後に拍をとらえた時刻
   const startTimeRef      = useRef(0);
   const lastUiTimeRef     = useRef(0);
 
@@ -165,6 +167,9 @@ const Training = () => {
   const scheduler = () => {
     const ctx = audioCtxRef.current;
     if (!ctx) return;
+    // 画面の処理が止まっていて鳴らしそびれた拍は飛ばす（まとめて鳴らさない）。拍の位置は変えない
+    const late = ctx.currentTime - nextBeatTimeRef.current;
+    if (late > BEAT_INTERVAL / 2) nextBeatTimeRef.current += Math.ceil(late / BEAT_INTERVAL) * BEAT_INTERVAL;
     while (nextBeatTimeRef.current < ctx.currentTime + SCHEDULE_AHEAD) {
       const delayMs = Math.max(0, (nextBeatTimeRef.current - ctx.currentTime) * 1000);
       scheduleBeep(delayMs);
@@ -203,11 +208,15 @@ const Training = () => {
 
     if (beat && !inWarmup) {
       beatCountRef.current += 1;
+      lastBeatAtRef.current = t;
       if (beat.intervalMs !== null && beat.intervalMs < 2000) {
         intervalsRef.current.push(beat.intervalMs);
         if (intervalsRef.current.length > MAX_INTERVALS) intervalsRef.current.shift();
       }
     }
+
+    // 手を止めたら、止める前のテンポを出し続けない（再開したら新しい間隔だけで出し直す）
+    if (t - lastBeatAtRef.current > STALE_MS) intervalsRef.current = [];
 
     // UI 更新を 250ms ごとに制限
     if (t - lastUiTimeRef.current >= UI_UPDATE_MS) {
@@ -440,6 +449,28 @@ const Training = () => {
     };
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  // ── 中断からの復帰（練習中のみ）────────────────────────────────────────────
+  // 電話や画面ロック、アプリの切り替えで音声が中断されると、戻っても自動では再開しないことがある。
+  // 画面に戻ったときと、画面に触れたとき（端末によっては操作が要る）に、音声とカメラ映像を再開する
+  useEffect(() => {
+    if (!isCounting) return undefined;
+    const resume = () => {
+      if (document.visibilityState !== 'visible') return;
+      const ctx = audioCtxRef.current;
+      if (ctx && ctx.state !== 'running' && ctx.state !== 'closed') ctx.resume().catch(() => {});
+      const video = videoRef.current;
+      if (video?.srcObject && video.paused) video.play().catch(() => {});
+    };
+    document.addEventListener('visibilitychange', resume);
+    window.addEventListener('pageshow', resume);
+    document.addEventListener('pointerdown', resume);
+    return () => {
+      document.removeEventListener('visibilitychange', resume);
+      window.removeEventListener('pageshow', resume);
+      document.removeEventListener('pointerdown', resume);
+    };
+  }, [isCounting]);
 
   // ── 開始 ───────────────────────────────────────────────────────────────────
   const startTraining = async () => {

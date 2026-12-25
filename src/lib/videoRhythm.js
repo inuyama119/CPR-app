@@ -15,6 +15,7 @@
  *
  * 繰り返しの動きがはっきりしないとき（動いていない・動きが小さい・リズムが乱れている）は ok=false を返す。
  * そのときは呼び出し側で今までの数え方の結果を使い、「参考値です」と添える。
+ * 探す範囲より速い動きは、見つけた周期の半分を本当の周期とみなして数える（テンポを半分に取り違えない）。
  * 動きの大きさの基準は、繰り返しがとても規則正しいときだけ緩める（小さく押している人を数えるため）。
  * 静止している人の細かいぶれ・うなずき程度の動きは、規則正しさが低い／動きが小さすぎるので数えない。
  */
@@ -111,11 +112,14 @@ function analyzeOne(samples, t0, t1, mode) {
   // 選んだ周期の半分でもよく重なるなら、本当の周期はもっと短い（探す範囲より速い）。
   // そのまま使うとテンポを半分に取り違えるので判断しない。正しい周期なら半分のずれでは逆向きに重なり負になる
   const half = Math.round(vals[best][0] / 2);
-  if (half >= 2 && ac(half) > 0.5 * vals[best][1]) return { ok: false, reason: 'too-fast', amp, periodicity };
+  const fast = half >= 2 && ac(half) > 0.5 * vals[best][1];
+  // 動きが小さい・規則正しくないときは、細かいぶれを速い圧迫と取り違えないよう判断しない
+  if (fast && (amp < AMP_MIN || periodicity < PERIODICITY_REGULAR)) return { ok: false, reason: 'too-fast', amp, periodicity };
   let L = vals[best][0];
   const [a, b, c] = [vals[best - 1][1], vals[best][1], vals[best + 1][1]];
   const d = a - 2 * b + c;
   if (d !== 0) L += 0.5 * (a - c) / d;   // 放物線で山の位置を細かく
+  if (fast) L /= 2;
   const bpm = 60 * RHYTHM_FS / L;
 
   const regular = periodicity >= PERIODICITY_REGULAR;
