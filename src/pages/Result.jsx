@@ -8,7 +8,7 @@ const Result = () => {
   const location = useLocation();
   const navigate = useNavigate();
   const hasResult = !!location.state?.scoreData;   // 評価をせずにこの画面を直接開いたときは false
-  const { scoreData, isFinished, isAborted, quality } = hasResult ? location.state : {
+  const { scoreData, isFinished, isAborted, quality, tooShort } = hasResult ? location.state : {
     scoreData: { compressions: 0, isBpmOk: false, isTiltOk: false, medianBpm: 0, medianTilt: 0 },
     isFinished: false,
     isAborted: false
@@ -22,9 +22,13 @@ const Result = () => {
     gap:   '解析中に端末の処理が追いつかない部分がありました。ほかのアプリを閉じて、もう一度お試しください。',
     pose:  '体が映っていない場面がありました。真横から全身が映るように撮影してください。',
     rhythm: 'リズムをはっきり読み取れませんでした（手首や肩が隠れた、リズムが一定でない、動きが少ない等）。真横から、腕と肩がよく見えるように撮影してください。',
+    short: '動画が短いため、リズムを十分に確かめられませんでした。20秒ほどで撮影してください。',
+    angle: '腕の角度を正しく読み取れませんでした。動画の向き（横倒しになっていないか）を確認して、真横から撮影してください。',
     count: '圧迫の一部を読み取れなかった可能性があります。真横から、腕の動きがよく見える距離で撮影してください（途中で圧迫を止めた場合もこの表示になります）。',
   };
   const qualityNotes = (quality?.warnings || []).map(w => QUALITY_NOTES[w]).filter(Boolean);
+  const isReference = qualityNotes.length > 0;                       // 参考値（ほめ言葉や紙吹雪は出さない）
+  const isTiltUnknown = !!quality?.warnings?.includes('angle');     // 姿勢は判定できなかった
 
   // 1. リズムの評価
   const rhythmEval = isRhythmOk
@@ -32,7 +36,9 @@ const Result = () => {
     : { char: '△', label: 'あと少し', color: 'var(--primary)' };
 
   // 2. 姿勢の評価
-  const postureEval = isTiltOk
+  const postureEval = isTiltUnknown
+    ? { char: '－', label: '判定できません', color: 'var(--text-gray)' }
+    : isTiltOk
     ? { char: '◎', label: '合格', color: 'var(--tertiary)' } 
     : { char: '△', label: 'あと少し', color: 'var(--primary)' };
 
@@ -63,6 +69,14 @@ const Result = () => {
     };
   }
 
+  // 参考値のときは、確かでない結果をほめたり励ましたりせず、撮り直しをすすめる
+  if (isReference) {
+    if (passCount === 2) overallEval.title = '基準をクリア';
+    overallEval.desc = passCount === 2
+      ? '基準を満たしていますが、参考値です。撮り直すと、より正確に評価できます。'
+      : '参考値のため、実際の技術とは違う場合があります。撮り直すと、より正確に評価できます。';
+  }
+
   // 4. アドバイスの簡略化 (中央値などの専門用語を排除)
   const advices = [];
   if (!isRhythmOk) {
@@ -72,12 +86,16 @@ const Result = () => {
       ? `【リズム】押すテンポが少し速すぎます。1分間に100〜120回が目安です。姿勢復習モードのリズム音に合わせて、テンポを整える練習をしましょう。`
       : `【リズム】押すテンポが少し遅めです。1分間に100〜120回が目安です。姿勢復習モードのリズム音に合わせて、テンポを上げる練習をしましょう。`);
   }
-  if (!isTiltOk) {
+  if (quality?.tempoUneven) {
+    const where = { faster: '後半にかけて速くなっています。', slower: '後半にかけて遅くなっています。' }[quality.tempoUneven] || '';
+    advices.push(`【リズム】テンポにむらがあります。${where}姿勢復習モードのリズム音に合わせて、同じ速さで押し続ける練習をしましょう。`);
+  }
+  if (!isTiltOk && !isTiltUnknown) {
     advices.push(`【姿勢】腕が少し斜めになっています。肩の真下に手を置き、真上から真っ直ぐに体重を乗せて押すことを意識しましょう。`);
   }
 
   useEffect(() => {
-    if (isFinished && passCount === 2) {
+    if (isFinished && passCount === 2 && !isReference) {
       confetti({
         particleCount: 150,
         spread: 70,
@@ -85,7 +103,7 @@ const Result = () => {
         colors: ['#FF4B72', '#3EE0C2', '#FFC03D']
       });
     }
-  }, [isFinished, passCount]);
+  }, [isFinished, passCount, isReference]);
 
   return (
     <div style={{ minHeight: '100vh', background: 'var(--surface)', padding: '24px' }}>
@@ -112,7 +130,7 @@ const Result = () => {
             >
               <AlertTriangle size={64} color="var(--primary)" style={{ margin: '0 auto 20px' }} />
               <h2 style={{ fontSize: '1.4rem', fontWeight: 900, color: 'var(--text-dark)', marginBottom: '12px' }}>計測を中断しました</h2>
-              <p style={{ fontSize: '0.95rem', color: 'var(--text-gray)', fontWeight: 'bold', lineHeight: 1.6 }}>撮影状況によりデータが取得できませんでした。「解析のコツ」を確認して、もう一度挑戦してみましょう。</p>
+              <p style={{ fontSize: '0.95rem', color: 'var(--text-gray)', fontWeight: 'bold', lineHeight: 1.6 }}>{tooShort ? '動画が短いため、測れませんでした。20秒ほどで撮影して、もう一度挑戦してみましょう。' : '撮影状況によりデータが取得できませんでした。「解析のコツ」を確認して、もう一度挑戦してみましょう。'}</p>
             </motion.div>
           ) : (
             <motion.div key="normal">

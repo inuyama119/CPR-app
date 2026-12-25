@@ -26,6 +26,9 @@ const MIN_COVERAGE = 0.7;                  // 区間のうち骨格を見つけ�
 export const AMP_MIN = 0.02;               // 動きの大きさ（腕の長さに対する上下の揺れの標準偏差）の下限
 export const PERIODICITY_MIN = 0.4;        // 周期の強さ（そのずらし幅での自己相関 ÷ ずらさないとき）の下限
 export const AMP_MIN_REGULAR = 0.014;      // 繰り返しがとても規則正しいとき（PERIODICITY_REGULAR 以上）は、動きがここまで小さくても数える
+const EVEN_WINDOW_SEC = 5, EVEN_STEP_SEC = 1;  // テンポのむら: 5 秒ずつ、1 秒ごとにずらして速さを出す
+const EVEN_PERIODICITY_MIN = 0.5;          // その 5 秒の繰り返しがこれより弱ければ、むらの判断に使わない
+export const EVEN_DIFF_BPM = 18;           // いちばん速い所と遅い所の差がこれ以上なら「むらがある」（手元の20本で普通に押した動画には出ない値）
 export const PERIODICITY_REGULAR = 0.7;    // （うなずき程度の動きは約 0.008〜0.011 なので数えない）
 
 const median = (a) => {
@@ -126,32 +129,65 @@ function analyzeOne(samples, t0, t1, mode) {
   if (amp < (regular ? AMP_MIN_REGULAR : AMP_MIN)) return { ok: false, reason: 'small', bpm, amp, periodicity };
   if (periodicity < PERIODICITY_MIN) return { ok: false, reason: 'irregular', bpm, amp, periodicity };
 
-  // 押し込みの底＝画面の下（y が大きい）。周期の 6 割より近い山は 1 つにまとめ、高さは動きの大きさに合わせる
-  const minDist = Math.max(2, Math.floor(L * 0.6));
+  const period = L / RHYTHM_FS;
+  const { count, missed, peakTimes, beats, span } = countPeaks(z, amp, t0, () => period);
+  const tempo = beats >= 3 && span > 0 ? 60 * beats / span : bpm;
+  return { ok: true, bpm: tempo, acBpm: bpm, count, missed, peakTimes, amp, periodicity, wave: z };
+}
+
+// 押し込みの底＝画面の下（z が大きい）の山を数える。periodAt(時刻) はその時刻あたりの 1 回の周期（秒）
+function countPeaks(z, amp, t0, periodAt) {
+  const n = z.length;
+  const at = (i) => periodAt(t0 + i / RHYTHM_FS);
+  // 周期の 6 割より近い山は 1 つにまとめ、高さは動きの大きさに合わせる
   const peaks = [];
   for (let i = 1; i < n - 1; i++) {
     if (z[i] > z[i - 1] && z[i] >= z[i + 1] && z[i] > 0.3 * amp) {
       const last = peaks.length ? peaks[peaks.length - 1] : -Infinity;
-      if (i - last < minDist) { if (z[i] > z[last]) peaks[peaks.length - 1] = i; }
+      if (i - last < Math.max(2, Math.floor(at(i) * RHYTHM_FS * 0.6))) { if (z[i] > z[last]) peaks[peaks.length - 1] = i; }
       else peaks.push(i);
     }
   }
   // 山の時刻を放物線で細かくする（1/15 秒刻みのままだとテンポが粗くなる）
   const peakTimes = peaks.map((i) => {
-    let off = 0;
-    if (i > 0 && i < n - 1) { const dd = z[i - 1] - 2 * z[i] + z[i + 1]; if (dd !== 0) off = Math.max(-0.5, Math.min(0.5, 0.5 * (z[i - 1] - z[i + 1]) / dd)); }
+    const dd = z[i - 1] - 2 * z[i] + z[i + 1];
+    const off = dd !== 0 ? Math.max(-0.5, Math.min(0.5, 0.5 * (z[i - 1] - z[i + 1]) / dd)) : 0;
     return t0 + (i + off) / RHYTHM_FS;
   });
   // テンポは山と山の間隔の平均から出す（リズムが揺れても平均の速さが出る）。
   // 周期の 1.5〜2.5 倍の間隔は山を 1 つ見落としたとみなして 2 回分に、それより長い間隔は中断とみなして除く。
-  const period = L / RHYTHM_FS;
   let beats = 0, span = 0, missed = 0;
   for (let i = 1; i < peakTimes.length; i++) {
     const iv = peakTimes[i] - peakTimes[i - 1];
-    const r = iv / period;
+    const r = iv / periodAt((peakTimes[i] + peakTimes[i - 1]) / 2);
     if (r < 1.5) { beats += 1; span += iv; }
     else if (r < 2.5) { beats += 2; span += iv; missed += 1; }
   }
-  const tempo = beats >= 3 && span > 0 ? 60 * beats / span : bpm;
-  return { ok: true, bpm: tempo, acBpm: bpm, count: peaks.length + missed, missed, peakTimes, amp, periodicity };
+  return { count: peaks.length + missed, missed, peakTimes, beats, span };
+}
+
+/**
+ * テンポのむらを調べる（analyzeRhythm で数えられたときに、最後に 1 回だけ使う）。
+ * 数える区間を 5 秒ずつ、1 秒ごとにずらして速さを出し、いちばん速い所と遅い所の差を見る。
+ * 差が大きいときは、所ごとの周期で数え直す（全体で 1 つの周期を使うと、速い所の山をまとめてしまうため）。
+ * @returns {{uneven:boolean, diff:number, trend:'faster'|'slower'|null, bpm:number, count:number, peakTimes:number[]}}
+ */
+export function checkEvenness(samples, t0, t1, rhythm) {
+  const same = { uneven: false, diff: 0, trend: null, bpm: rhythm.bpm, count: rhythm.count, peakTimes: rhythm.peakTimes };
+  const parts = [];
+  for (let a = t0; a + EVEN_WINDOW_SEC <= t1 + 1e-6; a += EVEN_STEP_SEC) {
+    const r = analyzeOne(samples, a, a + EVEN_WINDOW_SEC, rhythm.signal);
+    if (r.ok && r.periodicity >= EVEN_PERIODICITY_MIN) parts.push({ t: a + EVEN_WINDOW_SEC / 2, bpm: r.bpm });
+  }
+  if (parts.length < 3) return same;
+  // 1 か所だけの読み違いに引きずられないよう、前後 3 か所の中央の値でならす
+  const smooth = parts.map((p, i) => ({ t: p.t, bpm: median(parts.slice(Math.max(0, i - 1), i + 2).map((q) => q.bpm)) }));
+  const bpms = smooth.map((p) => p.bpm);
+  const diff = Math.max(...bpms) - Math.min(...bpms);
+  if (diff < EVEN_DIFF_BPM) return { ...same, diff };
+  const change = bpms[bpms.length - 1] - bpms[0];
+  const trend = Math.abs(change) < diff * 0.6 ? null : change > 0 ? 'faster' : 'slower';
+  const near = (t) => smooth.reduce((x, y) => (Math.abs(y.t - t) < Math.abs(x.t - t) ? y : x));
+  const c = countPeaks(rhythm.wave, rhythm.amp, t0, (t) => 60 / near(t).bpm);
+  return { uneven: true, diff, trend, bpm: c.beats >= 3 && c.span > 0 ? 60 * c.beats / c.span : rhythm.bpm, count: c.count, peakTimes: c.peakTimes };
 }

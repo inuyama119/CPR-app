@@ -2,7 +2,7 @@ import { useState, useRef, useEffect } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { Camera, ArrowLeft, AlertCircle, Loader2, Activity, User2, Clock, RotateCcw } from 'lucide-react';
 import { AnimatePresence, motion } from 'framer-motion';
-import { analyzeRhythm } from '../lib/videoRhythm.js';
+import { analyzeRhythm, checkEvenness } from '../lib/videoRhythm.js';
 import { IS_SYMPOSIUM } from '../edition.js';
 import { globalPoseLandmarker, poseEngine, poseDelegate, workerFailReason, isAIReady, preloadAIModel, nextDetectTs, nowMs, nextRunId, setPoseWorkerListener, postToPoseWorker, restartPoseEngine } from '../lib/poseModel.js';
 
@@ -13,7 +13,8 @@ const OVERLAY_MAX_PX = 720;   // 骨格を描く透明キャンバスの長辺�
 const SKIP_SEC       = 3;     // 動画の最初と最後の 3 秒は数えない（構え・片付け）
 const WARMUP_SEC     = 1.0;   // 数え始める 1 秒前から解析する。手首の動きのならし（平滑化）を、
                                // 数える区間に入る前に済ませるため
-const MIN_TILT_RATIO = 0.5;  // 腕の傾きを測れた回が、数えた回数のこの割合に満たなければ、区間全体の傾きの中央の値を使う
+const SHORT_VIDEO_SEC = 10;  // これより短い動画は、数える区間が 4 秒に足りずリズムを読み取れない
+const TILT_IMPOSSIBLE = 60;  // 圧迫中にはありえない腕の角度。動画が横倒し等とみなして姿勢を判定しない
 const MIN_COMPRESSIONS = 5;   // これ未満しか圧迫を検出できなければ「計測できなかった」として扱う
 // 回数・テンポの数え方（結果画面に出す値）
 //   'period' … 数える区間全体の上下の動きの周期から出す（見落としてもテンポが半分にならない）
@@ -77,6 +78,7 @@ const VideoEvaluation = () => {
   const [videoError, setVideoError] = useState(null);   // 動画を読み込めない・再生できないときの案内
   const [progress, setProgress] = useState(0);
   const [debugData, setDebugData] = useState({ tilt: 0, compressions: 0 });
+  const [isShortVideo, setIsShortVideo] = useState(false);
   const [showInstructions, setShowInstructions] = useState(true);
   const [finishing, setFinishing] = useState(false);   // 再生は終わり、残りのコマを解析中（ワーカー方式）
   const [finishInfo, setFinishInfo] = useState({ pct: 0 });   // 仕上げ中の進み具合
@@ -192,6 +194,7 @@ const VideoEvaluation = () => {
       setIsProcessing(false);
       setFinishing(false);
       setVideoError(null);
+      setIsShortVideo(false);
       // 読み込めなかったときに原因を絞れるよう、形式とサイズを覚えておく
       fileInfoRef.current = `${file.type || '形式不明'}・${(file.size / 1048576).toFixed(1)}MB`;
       // Blob URL はこの場（ファイルが確実に読める時点）で作る。setState の中で作ると次の描画まで遅れる
@@ -824,7 +827,7 @@ const VideoEvaluation = () => {
     stats.tilt = currentTilt;
 
     if (videoTime < SKIP_SEC || videoTime > video.duration - SKIP_SEC) return;
-    stats.allTilts.push(currentTilt);
+    stats.allTilts.push({ t: videoTime, tilt: currentTilt });
 
     if (diff > 0.003) {
       stats.isMovingDown = true;
@@ -859,7 +862,9 @@ const VideoEvaluation = () => {
   //   gap   … 解析が抜けた（端末が混み合った等）
   //   pose  … 体の位置を見つけられないコマが多い（体が画面から外れた・暗い・遠い）
   //   count … 回数がテンポと時間から見込まれる回数より少ない（圧迫の見落とし・途中で止めた）
-  //   rhythm… 動きの周期をはっきり読み取れず、今までの数え方で出した（finalizeAnalysis で足す）
+  //   rhythm… 動きの周期をはっきり読み取れず、今までの数え方で出した（以下 3 つは finalizeAnalysis で足す）
+  //   short … 動画が短く、動きの周期を調べられなかった
+  //   angle … 腕の角度が圧迫中にはありえない（動画が横倒し等）
   const assessQuality = (s, medianBpm, video) => {
     const dur = video && isFinite(video.duration) ? video.duration : 0;
     const winSec = dur - SKIP_SEC * 2;
@@ -906,14 +911,18 @@ const VideoEvaluation = () => {
     // 繰り返しの動きがはっきりしないとき（動いていない・動きが小さい・リズムが大きく乱れる）は、上で数えた結果を使い、
     // 「参考値です」と添える（今までの数え方は、粗い映像の細かいぶれを圧迫と数えることがあるため）。
     let rhythm = null;
+    let even = null;   // テンポのむら
     if (isPeriodRhythm() && video && isFinite(video.duration)) {
       rhythm = analyzeRhythm(used, SKIP_SEC, video.duration - SKIP_SEC);
       if (rhythm.ok) {
-        s.compressions = rhythm.count;
-        s.bpmValues = [rhythm.bpm];
-        // 腕の傾きは、手首の動きの向きが変わった瞬間で測った値を使う。人が小さく写っていると、その瞬間を
-        // とらえられず傾きを測れない（0° と扱われて合格になってしまう）ので、足りなければ区間全体の傾きを使う
-        if (s.tiltValues.length < rhythm.count * MIN_TILT_RATIO) s.tiltValues = s.allTilts;
+        even = checkEvenness(used, SKIP_SEC, video.duration - SKIP_SEC, rhythm);
+        s.compressions = even.count;
+        s.bpmValues = [even.bpm];
+        // 腕の傾きは、押している間（数えた底の前後半拍ずつ）のすべてのコマの中央の値を使う。
+        // 1 回につき 1 コマだけで測るより、骨格の読み取りの一瞬のずれに左右されにくい。
+        // 手を止めて体を起こしている間は含めない
+        const half = 30 / even.bpm;
+        s.tiltValues = s.allTilts.filter((x) => even.peakTimes.some((p) => Math.abs(p - x.t) <= half)).map((x) => x.tilt);
       }
     }
     // 判定は画面に出す数字（四捨五入後）で行う。丸める前で判定すると
@@ -927,20 +936,25 @@ const VideoEvaluation = () => {
       navigate('/result', { state: {
         mode: 'video_eval', isAborted: true, isFinished: false,
         scoreData: { compressions: s.compressions, medianBpm, medianTilt, isBpmOk: false, isTiltOk: false },
+        tooShort: !!video && video.duration < SHORT_VIDEO_SEC,
       } });
       return;
     }
 
+    // 傾きを1度も測れなかった（中央の値は 0° になる）・ありえない角度のときは、姿勢を合格にしない
+    const tiltUnknown = s.tiltValues.length === 0 || medianTilt >= TILT_IMPOSSIBLE;
     const scoreData = {
       compressions: s.compressions,
       medianBpm,
       medianTilt,
       isBpmOk: medianBpm >= 100 && medianBpm <= 120,
-      isTiltOk: medianTilt <= 20
+      isTiltOk: !tiltUnknown && medianTilt <= 20
     };
     const quality = assessQuality(s, medianBpm, video);
-    if (rhythm && !rhythm.ok && !quality.warnings.includes('rhythm')) quality.warnings.push('rhythm');
-    if (typeof window !== 'undefined') window.__veLast = { scoreData, quality, rhythm: rhythm && { ok: rhythm.ok, reason: rhythm.reason, signal: rhythm.signal, count: rhythm.count, bpm: rhythm.bpm, missed: rhythm.missed, amp: rhythm.amp, periodicity: rhythm.periodicity }, engine: poseEngine, dropped: perf.dropped, cutFrom: perf.cutFrom, replayed: !!perf.replaySeg, procMs: Math.round(perf.procEma) };   // 確認用
+    if (rhythm && !rhythm.ok) quality.warnings.push(rhythm.reason === 'short' ? 'short' : 'rhythm');
+    if (tiltUnknown) quality.warnings.push('angle');
+    if (even?.uneven) quality.tempoUneven = even.trend || 'mixed';   // 合否は変えず、助言だけ添える
+    if (typeof window !== 'undefined') window.__veLast = { scoreData, quality, rhythm: rhythm && { ok: rhythm.ok, reason: rhythm.reason, signal: rhythm.signal, count: rhythm.count, bpm: rhythm.bpm, missed: rhythm.missed, uneven: even && { on: even.uneven, diff: even.diff, trend: even.trend }, amp: rhythm.amp, periodicity: rhythm.periodicity }, engine: poseEngine, dropped: perf.dropped, cutFrom: perf.cutFrom, replayed: !!perf.replaySeg, procMs: Math.round(perf.procEma) };   // 確認用
     navigate('/result', { state: { mode: 'video_eval', scoreData, quality, bpm: medianBpm, isFinished: true } });
   };
 
@@ -1118,6 +1132,7 @@ const VideoEvaluation = () => {
               <video ref={videoRef} src={videoSrc} style={{ width: '100%', height: '100%', objectFit: 'contain' }} playsInline muted preload="auto"
                 onLoadedMetadata={(e) => {
                   const v = e.currentTarget;
+                  setIsShortVideo(isFinite(v.duration) && v.duration < SHORT_VIDEO_SEC);
                   if (!isAnalyzingRef.current && v.currentTime === 0) {
                     try { v.currentTime = 0.001; } catch { /* 表示のための移動なので失敗しても続行 */ }
                   }
@@ -1213,6 +1228,13 @@ const VideoEvaluation = () => {
             )
           )}
         </div>
+
+        {videoSrc && isShortVideo && !isProcessing && (
+          <div role="note" style={{ width: '100%', maxWidth: '800px', marginTop: '16px', background: '#FFF7E6', border: '2px solid #F5B94A', borderRadius: '16px', padding: '12px 16px', display: 'flex', alignItems: 'center', gap: '10px', color: '#92400E', fontWeight: 900, fontSize: '0.85rem', lineHeight: 1.6 }}>
+            <Clock size={20} style={{ flexShrink: 0 }} />
+            動画が短いため、正しく測れないことがあります。20秒ほどで撮影してください。
+          </div>
+        )}
 
         <div style={{ width: '100%', maxWidth: '800px', marginTop: '20px', background: 'white', padding: '16px', borderRadius: '16px', border: '2px solid #EEE', display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '12px' }}>
           <div style={{ fontSize: '0.8rem', fontWeight: 900 }}>現在の傾き: {debugData.tilt}°</div>

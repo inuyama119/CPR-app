@@ -1,4 +1,4 @@
-import { HashRouter, Routes, Route } from 'react-router-dom';
+import { HashRouter, Navigate, Routes, Route } from 'react-router-dom';
 import Home from './pages/Home';
 import Training from './pages/Training';
 import Result from './pages/Result';
@@ -20,6 +20,8 @@ function App() {
           <Route path="/training" element={<Training />} />
           <Route path="/result" element={<Result />} />
           <Route path="/video-eval" element={<VideoEvaluation />} />
+          {/* 存在しないアドレスはホームへ */}
+          <Route path="*" element={<Navigate to="/" replace />} />
         </Routes>
       </HashRouter>
     </>

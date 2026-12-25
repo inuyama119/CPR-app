@@ -98,6 +98,15 @@ const readSoundPref = () => {
   try { return localStorage.getItem(SOUND_KEY) !== 'off'; } catch { return true; }
 };
 
+// カメラを許可していないときの案内（端末によって設定の場所が違う）
+const cameraSettingsHint = () => {
+  const ua = navigator.userAgent;
+  const isIOS = /iPhone|iPad|iPod/.test(ua) || (/Macintosh/.test(ua) && navigator.maxTouchPoints > 1);   // iPad は Mac と名乗る
+  if (isIOS) return `設定アプリ › ${/CriOS/.test(ua) ? 'Chrome' : 'Safari'} › カメラ で許可できます`;
+  if (/Android/.test(ua)) return 'アドレス欄の左のマーク › 権限（サイトの設定）› カメラ で許可できます';
+  return 'アドレス欄の近くのマークから、カメラを許可できます';
+};
+
 const Training = () => {
   const navigate = useNavigate();
 
@@ -545,7 +554,7 @@ const Training = () => {
   const camMessage = {
     off:         cameraGranted ? 'カメラをオンにすると、ここに映ります' : '練習の前にカメラを許可してください',
     requesting:  '許可を待っています…',
-    denied:      'カメラが許可されていません。設定アプリ › Safari › カメラ で許可できます',
+    denied:      `カメラが許可されていません。${cameraSettingsHint()}`,
     error:       'カメラを起動できませんでした',
     unavailable: 'この端末ではカメラを使えません',
   }[camState];
