@@ -16,6 +16,9 @@ export let poseDelegate = null;           // 'GPU' | 'CPU'（AI をどちらで�
 export let aiLoadError = null;
 export let workerFailReason = null;       // ワーカー方式を使えなかった理由（実機での確認用に画面に出す）
 let aiLoadPromise = null;
+let aiLoadStartedAt = 0;                  // 読み込みを始めた時刻（時間がかかっているかを見る）
+export const getAiLoadStartedAt = () => aiLoadStartedAt;
+export const WORKER_TIMEOUT = 'timeout';  // 準備が間に合わず予備の方式に切り替えた（読み込み直すと直ることがある）
 
 export const nowMs = () => performance.now();
 
@@ -107,7 +110,7 @@ const initWorker = () => new Promise((resolve) => {
     }
     resolve(ok);
   };
-  const timer = setTimeout(() => finish(false, 'timeout'), WORKER_INIT_TIMEOUT_MS);
+  const timer = setTimeout(() => finish(false, WORKER_TIMEOUT), WORKER_INIT_TIMEOUT_MS);
   w.onmessage = (e) => {
     if (e.data?.type === 'ready') { readyDelegate = e.data.delegate; finish(true); }
     else if (e.data?.type === 'error') finish(false, e.data.message);
@@ -161,6 +164,7 @@ export const preloadAIModel = () => {
   if (aiLoadPromise) return aiLoadPromise;
 
   aiLoadError = null;
+  aiLoadStartedAt = nowMs();
   aiLoadPromise = (async () => {
     try {
       workerFailReason = typeof Worker === 'undefined' ? 'Worker 未対応'

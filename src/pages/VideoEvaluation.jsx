@@ -4,9 +4,11 @@ import { Camera, ArrowLeft, AlertCircle, Loader2, Activity, User2, Clock, Rotate
 import { AnimatePresence, motion } from 'framer-motion';
 import { analyzeRhythm, checkEvenness } from '../lib/videoRhythm.js';
 import { IS_SYMPOSIUM } from '../edition.js';
-import { globalPoseLandmarker, poseEngine, poseDelegate, workerFailReason, isAIReady, preloadAIModel, nextDetectTs, nowMs, nextRunId, setPoseWorkerListener, postToPoseWorker, restartPoseEngine } from '../lib/poseModel.js';
+import { globalPoseLandmarker, poseEngine, poseDelegate, workerFailReason, isAIReady, preloadAIModel, nextDetectTs, nowMs, nextRunId, setPoseWorkerListener, postToPoseWorker, restartPoseEngine, getAiLoadStartedAt, WORKER_TIMEOUT } from '../lib/poseModel.js';
 
 // ── 解析の設定 ────────────────────────────────────────────────────────────────
+const SLOW_LOAD_MS   = 20000; // AI の準備がこれより長いとき、読み込み直せることを知らせる
+const SLOW_FINISH_MS = 30000; // 映像が終わってからこれより長くかかるとき、同じく知らせる
 const UI_UPDATE_MS   = 250;   // 進捗・傾き・回数の画面更新は 1 秒に 4 回まで
 const LIVE_RHYTHM_MS = 1000;  // 解析中の回数を、動きの周期から出し直す間隔
 const OVERLAY_MAX_PX = 720;   // 骨格を描く透明キャンバスの長辺の上限（4K 動画でも表示には十分）
@@ -61,6 +63,26 @@ const Q_MAX_GAP_SEC   = 0.5;  // ① 一度に 0.5 秒（120回/分の圧迫1回
 const Q_MISSING_RATIO = 0.1;  // ① または、数える区間の 1 割以上を解析できなかった
 const Q_POSE_RATIO    = 0.8;  // ② 体の位置を見つけられたコマが 8 割未満
 const Q_COUNT_RATIO   = 0.8;  // ③ 数えた回数が、テンポと時間から見込まれる回数の 8 割未満
+
+// 時間がかかっているときの案内。since（省くと表示の条件がそろった時）から afterMs たつまでは何も出さない
+const ReloadNotice = ({ since, afterMs = 0, title, text }) => {
+  const [show, setShow] = useState(afterMs <= 0);
+  useEffect(() => {
+    if (afterMs <= 0) return undefined;
+    const id = setTimeout(() => setShow(true), Math.max(0, afterMs - (since ? nowMs() - since : 0)));
+    return () => clearTimeout(id);
+  }, [since, afterMs]);
+  if (!show) return null;
+  return (
+    <div role="status" style={{ width: '100%', maxWidth: '800px', marginTop: '16px', background: '#FFF7E6', border: '2px solid #F5B94A', borderRadius: '16px', padding: '14px 16px', color: '#92400E', textAlign: 'center' }}>
+      <p style={{ margin: '0 0 4px', fontWeight: 900, fontSize: '0.95rem' }}>{title}</p>
+      <p style={{ margin: '0 0 12px', fontWeight: 700, fontSize: '0.8rem', lineHeight: 1.6, textAlign: 'left' }}>{text}</p>
+      <button className="btn-pop secondary" onClick={() => window.location.reload()} style={{ fontSize: '0.95rem', padding: '10px 20px' }}>
+        <RotateCcw size={18} /> 読み込み直す
+      </button>
+    </div>
+  );
+};
 
 const VideoEvaluation = () => {
   const navigate = useNavigate();
@@ -1228,6 +1250,20 @@ const VideoEvaluation = () => {
             )
           )}
         </div>
+
+        {/* 時間がかかっているときの案内。勝手には読み込み直さず、待つか読み込み直すかを選んでもらう */}
+        {!isModelLoaded && !modelFailed && (
+          <ReloadNotice since={getAiLoadStartedAt()} afterMs={SLOW_LOAD_MS} title="AIの準備に時間がかかっています"
+            text={`通信が遅い場合は、そのままお待ちください。しばらく変わらないときは、読み込み直してください。${videoSrc ? '動画は選び直しになります。' : ''}`} />
+        )}
+        {isModelLoaded && !isProcessing && poseEngine === 'main' && workerFailReason === WORKER_TIMEOUT && (
+          <ReloadNotice title="結果が出るまで、いつもより時間がかかります"
+            text={`AIの準備が間に合わず、予備の方式で動いています。このまま使えますが、読み込み直すと速くなることがあります。${videoSrc ? '動画は選び直しになります。' : ''}`} />
+        )}
+        {isProcessing && finishing && (
+          <ReloadNotice afterMs={SLOW_FINISH_MS} title="結果をまとめるのに時間がかかっています"
+            text="％の数字が増えていれば、そのままお待ちください。変わらないときは、読み込み直してください。動画は選び直しになります。" />
+        )}
 
         {videoSrc && isShortVideo && !isProcessing && (
           <div role="note" style={{ width: '100%', maxWidth: '800px', marginTop: '16px', background: '#FFF7E6', border: '2px solid #F5B94A', borderRadius: '16px', padding: '12px 16px', display: 'flex', alignItems: 'center', gap: '10px', color: '#92400E', fontWeight: 900, fontSize: '0.85rem', lineHeight: 1.6 }}>
